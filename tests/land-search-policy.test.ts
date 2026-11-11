@@ -246,6 +246,27 @@ describe('edge policy integration', () => {
     expect(truncated.prefix!.atStart).toBe(true);
     expect(truncated.prefix!.knownBlockerAhead).toBeUndefined();
   });
+
+  it('defers an edge to observation as an UNKNOWN boundary instead of rejecting it', () => {
+    const deferEast: LandSearchEdgePolicy = {
+      version: 'defer-east',
+      evaluate(edge) {
+        return edge.to.x > edge.from.x
+          ? { allow: false, observe: true, reason: 'center support not recorded', supportColumn: { minY: -1, maxY: -1 } }
+          : { allow: true };
+      },
+    };
+    const result = searchLandRoute(terrain(flat()), request({ edgePolicy: deferEast }), 2000);
+    expect(result.policy!.rejectedEdges).toBe(0);
+    expect(result.policy!.deferredEdges ?? 0).toBeGreaterThan(0);
+    const deferred = result.boundaries.find((boundary) => boundary.status === 'UNKNOWN'
+      && boundary.reason === 'center support not recorded');
+    expect(deferred).toBeDefined();
+    expect(deferred!.supportColumn).toEqual({ minY: -1, maxY: -1 });
+    // Deferred edges are evidence gaps, not allowed edges.
+    expect(result.transitions.every((transition) =>
+      !(transition.to.x > transition.from.x && Math.abs(transition.to.z - transition.from.z) < 1e-9))).toBe(true);
+  });
 });
 
 describe('edge policy reads and invalidation', () => {
@@ -497,6 +518,9 @@ describe('edge policy budgets and failures', () => {
       { allow: true, extraCost: Number.NaN },
       { allow: true, extraCost: Number.POSITIVE_INFINITY },
       { allow: false, reason: '' },
+      { allow: false, reason: 'x', observe: false },
+      { allow: false, reason: 'x', observe: true, supportColumn: { minY: 2, maxY: 1 } },
+      { allow: false, reason: 'x', observe: true, supportColumn: { minY: 0.5, maxY: 2 } },
     ]) {
       expect(() => searchLandRoute(map, request({ edgePolicy: invalid(decision) }), 2000)).toThrow();
     }

@@ -133,7 +133,13 @@ export interface LandSearchPolicyEdge {
 
 export type LandSearchPolicyDecision =
   | { allow: true; extraCost?: number }
-  | { allow: false; reason: string };
+  /**
+   * `observe: true` means the edge is not a delegation restriction: its
+   * destination needs evidence before it can be priced. The search records an
+   * UNKNOWN boundary (with the optional support column to observe) and keeps
+   * exploring other edges. A plain rejection has no `observe` flag.
+   */
+  | { allow: false; reason: string; observe?: true; supportColumn?: { minY: number; maxY: number } };
 
 /**
  * Recorded facts for a policy read. This is not geometry-OPEN proof and does
@@ -172,6 +178,8 @@ export interface LandSearchPolicySummary {
   version: string;
   reads: number;
   rejectedEdges: number;
+  /** Edges deferred to observation instead of being rejected; present when nonzero. */
+  deferredEdges?: number;
   /** One bounded example, never the prefix's known terrain blocker. */
   firstRejection?: LandSearchPolicyRejection;
 }
@@ -274,7 +282,7 @@ function validatePolicyDecision(value: unknown): LandSearchPolicyDecision {
   if (typeof value !== 'object' || value === null || typeof (value as { allow?: unknown }).allow !== 'boolean') {
     throw new Error('land search edge policy must return an object with a boolean allow field');
   }
-  const decision = value as { allow: boolean; extraCost?: unknown; reason?: unknown };
+  const decision = value as { allow: boolean; extraCost?: unknown; reason?: unknown; observe?: unknown; supportColumn?: unknown };
   if (decision.allow) {
     if (decision.extraCost !== undefined
       && (typeof decision.extraCost !== 'number' || !Number.isFinite(decision.extraCost) || decision.extraCost < 0)) {
@@ -284,6 +292,23 @@ function validatePolicyDecision(value: unknown): LandSearchPolicyDecision {
   }
   if (typeof decision.reason !== 'string' || decision.reason.length === 0) {
     throw new Error('land search edge policy rejection requires a nonempty reason string');
+  }
+  if (decision.observe === true) {
+    const column = decision.supportColumn;
+    if (column !== undefined) {
+      if (typeof column !== 'object' || column === null) {
+        throw new Error('land search edge policy supportColumn must be {minY, maxY} safe integers with minY <= maxY');
+      }
+      const { minY, maxY } = column as { minY?: unknown; maxY?: unknown };
+      if (!Number.isSafeInteger(minY) || !Number.isSafeInteger(maxY) || (minY as number) > (maxY as number)) {
+        throw new Error('land search edge policy supportColumn must be {minY, maxY} safe integers with minY <= maxY');
+      }
+      return { allow: false, reason: decision.reason, observe: true, supportColumn: { minY: minY as number, maxY: maxY as number } };
+    }
+    return { allow: false, reason: decision.reason, observe: true };
+  }
+  if (decision.observe !== undefined) {
+    throw new Error('land search edge policy observe must be true when present');
   }
   return { allow: false, reason: decision.reason };
 }
@@ -456,6 +481,7 @@ function* searchChunks(
   let policyReads = 0;
   let policyReadsThisEdge = 0;
   let policyRejectedEdges = 0;
+  let policyDeferredEdges = 0;
   let policyFirstRejection: LandSearchPolicyRejection | undefined;
   // Continuous feet XZ, never centered block coordinates. The origin/bearing
   // were validated and normalized once at the request boundary.
@@ -786,6 +812,7 @@ function* searchChunks(
           version: policyVersion!,
           reads: policyReads,
           rejectedEdges: policyRejectedEdges,
+          ...(policyDeferredEdges === 0 ? {} : { deferredEdges: policyDeferredEdges }),
           ...(policyFirstRejection === undefined ? {} : {
             firstRejection: {
               from: { ...policyFirstRejection.from },
@@ -976,6 +1003,14 @@ function* searchChunks(
             if (!Number.isFinite(cost)) {
               throw new Error('land search edge policy produced a non-finite path cost');
             }
+          } else if (decision.observe === true) {
+            // This edge is not a delegation restriction: its destination needs
+            // evidence. Record an UNKNOWN boundary (including the support column
+            // the caller wants observed) and keep exploring other edges.
+            policyDeferredEdges += 1;
+            if (!quiet) boundary(node.point, to, 'UNKNOWN', decision.reason, decision.supportColumn);
+            yield* pause();
+            return 'ok';
           } else {
             policyRejectedEdges += 1;
             policyFirstRejection ??= {
