@@ -282,6 +282,27 @@ export interface PersistentFactStoreOptions extends InMemoryFactStoreOptions {
 }
 
 /**
+ * Bounded retention for gone/revoked facts. An omitted count keeps every record
+ * of that kind; a provided count keeps only the newest records (by gone/revoked
+ * time, falling back to observation time) and physically drops the rest.
+ *
+ * This is maintenance, not observation: dropping gone history must advance the
+ * facts revision so the next checkpoint writes the smaller domain.
+ */
+export interface FactCompactionOptions {
+  keepGonePlaces?: number;
+  keepGoneResources?: number;
+  keepGoneContainers?: number;
+}
+
+/** How many gone/revoked records physical compaction removed, per kind. */
+export interface FactCompactionResult {
+  places: number;
+  resources: number;
+  containers: number;
+}
+
+/**
  * Synchronous facts authority with an explicit persistence lifecycle.
  *
  * Writes and reads are the hot path and are visible immediately. A caller
@@ -311,6 +332,14 @@ export interface FactStore {
   places(query?: FactQuery): FactPage<PlaceFact>;
   resources(query?: ResourceFactQuery): FactPage<ResourceAnchorFact>;
   containers(query?: FactQuery): FactPage<ContainerAnchorFact>;
+
+  /**
+   * Physically drop old gone/revoked records down to the requested per-kind
+   * retention. Live facts are never touched. Removed records are gone from
+   * subsequent captures, so this is the bounded-history mechanism that keeps a
+   * long-lived snapshot under its serialized capacity limit.
+   */
+  compactGone(options?: FactCompactionOptions): FactCompactionResult;
 
   /** Local facts revision; advanced only by a write that actually changed memory. */
   readonly revision: number;

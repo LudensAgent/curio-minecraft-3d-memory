@@ -14,6 +14,8 @@ import { InMemoryFactStore } from './in-memory-facts-store.js';
 import {
   type ContainerAnchorFact,
   type FactCheckpointSnapshot,
+  type FactCompactionOptions,
+  type FactCompactionResult,
   type FactGoneEvidence,
   type FactPage,
   type FactQuery,
@@ -99,6 +101,14 @@ export class PersistentFactStore implements FactStore {
 
   containers(query: FactQuery = {}): FactPage<ContainerAnchorFact> {
     return this.inner.containers(query);
+  }
+
+  compactGone(options: FactCompactionOptions = {}): FactCompactionResult {
+    const removed = this.inner.compactGone(options);
+    // Physical removal is a real mutation: the next capture must carry the
+    // smaller domain, so the persistent revision advances with it.
+    if (removed.places + removed.resources + removed.containers > 0) this.revisionField += 1;
+    return removed;
   }
 
   checkpointSnapshot(): FactCheckpointSnapshot {

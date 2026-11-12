@@ -38,6 +38,8 @@ export {
 export type {
   ContainerAnchorFact,
   FactCheckpointSnapshot,
+  FactCompactionOptions,
+  FactCompactionResult,
   FactGoneEvidence,
   FactLocation,
   FactMigrationState,
