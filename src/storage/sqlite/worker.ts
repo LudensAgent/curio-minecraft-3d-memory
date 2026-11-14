@@ -12,7 +12,7 @@
 import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { VOXEL_FRAME_BYTES } from './types.js';
+import { MAX_PRUNE_SECTIONS, VOXEL_FRAME_BYTES } from './types.js';
 import type { ActionRecord } from '../../navigation/types.js';
 import { JournalConflictError, canonicalizeJournalRecord } from './journal.js';
 import type {
@@ -1181,6 +1181,23 @@ function readSchemaMeta(connection: Database.Database, key: string): string | un
   return row?.value;
 }
 
+/** Next section `seq` to allocate for one world (monotonic across deletes). */
+function voxelSeqMetaKey(wId: string): string {
+  return `voxel_next_seq:${wId}`;
+}
+
+function readVoxelNextSeq(connection: Database.Database, wId: string): number {
+  const raw = readSchemaMeta(connection, voxelSeqMetaKey(wId));
+  const parsed = raw === undefined ? Number.NaN : Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+function writeVoxelNextSeq(connection: Database.Database, wId: string, next: number): void {
+  connection
+    .prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .run(voxelSeqMetaKey(wId), String(next));
+}
+
 /**
  * The facts migration record is required for a v9 database. Its absence is
  * corruption/partial migration, never a reason to consult old domains.
@@ -1383,6 +1400,7 @@ function writeCheckpoint(
 ): {
   ledgerStats: LedgerStats | null;
   voxelStats: VoxelCommittedStats;
+  voxelMaxSeq: number;
   journalStats: { records: number; bytes: number };
   factsCommitted: boolean;
   factsDeferred?: FactSourceGap;
@@ -1390,6 +1408,7 @@ function writeCheckpoint(
   const tx = connection.transaction((): {
     ledgerStats: LedgerStats | null;
     voxelStats: VoxelCommittedStats;
+    voxelMaxSeq: number;
     journalStats: { records: number; bytes: number };
     factsCommitted: boolean;
     factsDeferred?: FactSourceGap;
@@ -1432,6 +1451,8 @@ function writeCheckpoint(
         nextVoxelStats.paletteEntries += s.paletteEntries;
         nextVoxelStats.payloadBytes += Buffer.byteLength(s.payload, 'utf8');
       });
+      // A full baseline restarts seq at 0..n-1; the next allocation starts at n.
+      writeVoxelNextSeq(connection, wId, voxel.sections.length);
     } else if (voxel.mode === 'incremental') {
       if (voxelStats === null) throw new Error('voxel committed stats are not initialized');
       nextVoxelStats = { ...voxelStats };
@@ -1439,13 +1460,10 @@ function writeCheckpoint(
         'SELECT observed_cells, palette_entries, octet_length(payload) AS bytes '
         + 'FROM spatial_sections WHERE world_id = ? AND id = ?',
       );
-      // Existing rows keep their `seq` (stable order); new rows are appended after
-      // the current max seq, in batch order. Only an existing row's payload changes,
-      // so the on-disk order never moves and seq never duplicates.
-      const maxSeqRow = connection
-        .prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM spatial_sections WHERE world_id = ?')
-        .get(wId) as { n: number };
-      const baseSeq = maxSeqRow.n;
+      // Existing rows keep their `seq` (stable order); new rows are appended at the
+      // world's monotonic watermark, in batch order. Deriving the base from MAX(seq)
+      // would reuse a pruned section's seq and break stable pagination.
+      const baseSeq = readVoxelNextSeq(connection, wId);
       const upsertSection = connection.prepare(
         'INSERT INTO spatial_sections (world_id, seq, id, payload, observed_cells, palette_entries, revision, dimension, cx, cz, sy, game_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ' +
           'ON CONFLICT(world_id, id) DO UPDATE SET payload = excluded.payload, observed_cells = excluded.observed_cells, palette_entries = excluded.palette_entries, revision = excluded.revision, dimension = excluded.dimension, cx = excluded.cx, cz = excluded.cz, sy = excluded.sy, game_version = excluded.game_version',
@@ -1478,6 +1496,7 @@ function writeCheckpoint(
         nextVoxelStats.paletteEntries += s.paletteEntries;
         nextVoxelStats.payloadBytes += Buffer.byteLength(s.payload, 'utf8');
       });
+      writeVoxelNextSeq(connection, wId, baseSeq + voxel.sections.length);
     } else {
       nextVoxelStats = voxelStats ?? readVoxelStats(connection, wId);
     }
@@ -1585,9 +1604,13 @@ function writeCheckpoint(
         gameVersion,
         nextSeq,
       );
+    const voxelMaxSeqRow = connection
+      .prepare('SELECT COALESCE(MAX(seq), -1) AS n FROM spatial_sections WHERE world_id = ?')
+      .get(wId) as { n: number };
     return {
       ledgerStats,
       voxelStats: nextVoxelStats,
+      voxelMaxSeq: voxelMaxSeqRow.n,
       journalStats: nextJournalStats,
       factsCommitted,
       ...(factsDeferred === undefined ? {} : { factsDeferred }),
@@ -2736,6 +2759,14 @@ function readVoxelStats(connection: Database.Database, wId: string): VoxelCommit
   };
 }
 
+/** Serialized directory size, identical to the open-path watermark. */
+function voxelDirectoryBytes(stats: VoxelCommittedStats, wId: string): number {
+  return stats.payloadBytes
+    + VOXEL_FRAME_BYTES
+    + Buffer.byteLength(JSON.stringify(wId), 'utf8')
+    + Math.max(0, stats.sections - 1);
+}
+
 function loadVoxelDirectory(
   connection: Database.Database,
   wId: string,
@@ -2773,11 +2804,15 @@ function loadVoxelDirectory(
     )
     .get(wId) as { sections: number; observed_cells: number; palette_entries: number; payload_bytes: number; max_seq: number };
   const sections = totals.sections;
-  const bytes =
-    totals.payload_bytes +
-    VOXEL_FRAME_BYTES +
-    Buffer.byteLength(JSON.stringify(wId), 'utf8') +
-    Math.max(0, sections - 1);
+  const bytes = voxelDirectoryBytes(
+    {
+      sections: totals.sections,
+      observedCells: totals.observed_cells,
+      paletteEntries: totals.palette_entries,
+      payloadBytes: totals.payload_bytes,
+    },
+    wId,
+  );
   if (sections > resolved.maxVoxelSections) {
     throw new Error(`snapshot exceeds maxVoxelSections (${sections})`);
   }
@@ -2899,6 +2934,18 @@ function handleOpen(msg: WorkerRequest & { type: 'open' }): void {
     const legacyStore = loadLegacyStoreSummary(connection, msg.worldId);
     const journal = loadJournalMeta(connection, msg.worldId, msg.journalLimits);
     voxelStats = readVoxelStats(connection, msg.worldId);
+    // The seq watermark is monotonic across deletes: initialize it for databases
+    // written before the watermark existed, and never derive allocation from
+    // MAX(seq) again (a pruned max seq must not be reused by a new section).
+    writeVoxelNextSeq(
+      connection,
+      msg.worldId,
+      Math.max(readVoxelNextSeq(connection, msg.worldId), voxelStats.sections === 0
+        ? 0
+        : ((connection
+            .prepare('SELECT COALESCE(MAX(seq), -1) AS n FROM spatial_sections WHERE world_id = ?')
+            .get(msg.worldId) as { n: number }).n + 1)),
+    );
     journalStats = { records: journal.recordCount, bytes: journal.recordBytes };
     // The Minecraft game version of the voxel baseline this open restores from.
     // It is read from the latest *voxel* checkpoint (`has_voxel = 1`), never from
@@ -3089,6 +3136,7 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
     return;
   }
   let committedLedger: LedgerStats | null = null;
+  let committedVoxelMaxSeq = -1;
   let factsCommitted = false;
   let factsDeferred: FactSourceGap | undefined;
   try {
@@ -3111,6 +3159,7 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
     }, limits, journalLimits);
     committedLedger = committed.ledgerStats;
     voxelStats = committed.voxelStats;
+    committedVoxelMaxSeq = committed.voxelMaxSeq;
     journalStats = committed.journalStats;
     factsCommitted = committed.factsCommitted;
     factsDeferred = committed.factsDeferred;
@@ -3132,6 +3181,7 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
     requestId: msg.requestId,
     checkpointId: msg.checkpointId,
     voxelBytes,
+    voxelMaxSeq: committedVoxelMaxSeq,
     journalRecordCount: journalStats?.records ?? 0,
     journalRecordBytes: journalStats?.bytes ?? 0,
     factsCommitted,
@@ -3197,6 +3247,72 @@ function handleDirectoryPage(msg: WorkerRequest & { type: 'directory_page' }): v
     requestId: msg.requestId,
     page: nextAfter === undefined ? { items } : { items, nextAfter },
   });
+}
+
+function handlePruneSections(msg: WorkerRequest & { type: 'prune_sections' }): void {
+  if (db === null || worldId === null) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'worker is not open' });
+    return;
+  }
+  if (msg.worldId !== worldId) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'prune worldId does not match session worldId' });
+    return;
+  }
+  // Key shape is validated once by the session at the public boundary; the worker
+  // still owns its own batch bound so one message cannot schedule unbounded work.
+  if (!Array.isArray(msg.keys) || msg.keys.length === 0 || msg.keys.length > MAX_PRUNE_SECTIONS) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: `prune requires 1..${MAX_PRUNE_SECTIONS} keys` });
+    return;
+  }
+  const active = db;
+  const activeWorld = worldId;
+  const keys = msg.keys;
+  try {
+    const result = active.transaction(() => {
+      const remove = active.prepare('DELETE FROM spatial_sections WHERE world_id = ? AND id = ?');
+      const maxBefore = (active
+        .prepare('SELECT COALESCE(MAX(seq), -1) AS n FROM spatial_sections WHERE world_id = ?')
+        .get(activeWorld) as { n: number }).n;
+      const deleted: SectionKey[] = [];
+      const notFound: SectionKey[] = [];
+      for (const key of keys) {
+        const out = remove.run(activeWorld, voxelSectionIdFromKey(key));
+        if (out.changes === 1) deleted.push({ worldId: activeWorld, ...key });
+        else notFound.push({ worldId: activeWorld, ...key });
+      }
+      const stats = readVoxelStats(active, activeWorld);
+      // Deleting never lowers the allocation watermark: a later section must not
+      // reuse a forgotten seq (stable pagination / seq→key identity).
+      writeVoxelNextSeq(active, activeWorld, Math.max(readVoxelNextSeq(active, activeWorld), maxBefore + 1));
+      const maxRow = active
+        .prepare('SELECT COALESCE(MAX(seq), -1) AS n FROM spatial_sections WHERE world_id = ?')
+        .get(activeWorld) as { n: number };
+      return { deleted, notFound, stats, maxSeq: maxRow.n };
+    })();
+    // Apply the new committed stats only after the transaction committed: a rolled
+    // back delete must never advance the checkpoint capacity accounting.
+    voxelStats = result.stats;
+    respond({
+      type: 'prune_sections_ok',
+      requestId: msg.requestId,
+      deleted: result.deleted,
+      notFound: result.notFound,
+      totals: {
+        sections: result.stats.sections,
+        observedCells: result.stats.observedCells,
+        paletteEntries: result.stats.paletteEntries,
+        bytes: voxelDirectoryBytes(result.stats, activeWorld),
+        maxSeq: result.maxSeq,
+      },
+    });
+  } catch (error) {
+    respond({
+      type: 'error',
+      requestId: msg.requestId,
+      kind: 'sql',
+      message: `prune failed: ${error instanceof Error ? error.message : String(error)}`,
+    });
+  }
 }
 
 function handleLoadSections(msg: WorkerRequest & { type: 'load_sections' }): void {
@@ -3424,6 +3540,9 @@ parentPort!.on('message', (msg: WorkerRequest) => {
       break;
     case 'directory_page':
       handleDirectoryPage(msg);
+      break;
+    case 'prune_sections':
+      handlePruneSections(msg);
       break;
     case 'load_sections':
       handleLoadSections(msg);

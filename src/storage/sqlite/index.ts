@@ -55,6 +55,8 @@ export type {
   PendingJournalSnapshot,
   PersistenceErrorKind,
   PlacedBlockRecord,
+  PruneRejectionReason,
+  PruneSectionsResult,
   PortalEndpointEvidence,
   PortalTraversalDirection,
   PortalTraversalKind,
