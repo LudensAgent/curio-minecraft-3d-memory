@@ -276,6 +276,8 @@ export type {
   LegacyStoreSummary,
   OpenSpatialSessionOptions,
   PersistenceErrorKind,
+  PruneRejectionReason,
+  PruneSectionsResult,
   SessionLifecycle,
   SnapshotLimits,
   SpatialCheckpointResult,

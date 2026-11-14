@@ -336,6 +336,8 @@ export class VoxelMap {
    * directory entry on each checkpoint.
    */
   private directoryTotals = { sections: 0, observedCells: 0, paletteEntries: 0, bytes: 0 };
+  /** Worker-confirmed highest committed seq (-1 when the directory is empty). */
+  private committedMaxSeqValue = -1;
   /** Next stable seq for a new directory entry; avoids scanning max(seq) per ACK. */
   private nextDirectorySeq = 0;
   /** Sorted-by-seq page index; invalidated only when the directory changes. */
@@ -1020,6 +1022,7 @@ export class VoxelMap {
       this.directoryTotals.paletteEntries += entry.paletteEntries;
       this.directoryTotals.bytes += entry.bytes;
       this.nextDirectorySeq = Math.max(this.nextDirectorySeq, entry.seq + 1);
+      this.committedMaxSeqValue = Math.max(this.committedMaxSeqValue, entry.seq);
     }
     this.directorySeqOrder = null;
     this.directoryMetadataComplete = true;
@@ -1052,6 +1055,7 @@ export class VoxelMap {
       bytes: summary.bytes,
     };
     this.nextDirectorySeq = Math.max(0, summary.maxSeq + 1);
+    this.committedMaxSeqValue = summary.maxSeq;
     this.directoryMetadataComplete = false;
     this.directoryInstalled = true;
   }
@@ -1303,6 +1307,58 @@ export class VoxelMap {
       result.unloaded.push({ ...key });
     }
     return result;
+  }
+
+  /** True when any lease currently covers this section (does not load it). */
+  isPinned(key: SectionKey): boolean {
+    assertSectionKey(this.worldId, key);
+    return (this.pinCounts.get(dirKey(key.dim, key.cx, key.cz, key.sy)) ?? 0) > 0;
+  }
+
+  /** True when the resident section has unsaved changes. */
+  isPendingSave(key: SectionKey): boolean {
+    assertSectionKey(this.worldId, key);
+    const section = this.residentSection(key);
+    return section !== undefined && this.pendingSections.has(section);
+  }
+
+  /** Current committed directory totals (manual mode; zeros in eager mode). */
+  get committedDirectorySummary(): VoxelDirectorySummary {
+    return { ...this.directoryTotals, maxSeq: this.committedMaxSeqValue };
+  }
+
+  /** Record the worker-confirmed highest committed seq after a checkpoint (manual directory only). */
+  setCommittedMaxSeq(seq: number): void {
+    if (!this.manualResidency) return;
+    this.committedMaxSeqValue = seq;
+    this.nextDirectorySeq = Math.max(this.nextDirectorySeq, seq + 1);
+  }
+
+  /**
+   * Forget committed directory entries after the worker deleted their rows.
+   * Runtime payloads must already be non-resident. `totals` are the worker's
+   * authoritative counts after the delete. Forgetting is the absence of a
+   * committed record: it never marks a cell as air, unpassable or stale.
+   */
+  pruneCommittedDirectory(keys: readonly SectionKey[], totals: VoxelDirectorySummary): void {
+    if (!this.manualResidency) return;
+    for (const key of keys) {
+      assertSectionKey(this.worldId, key);
+      const dk = dirKey(key.dim, key.cx, key.cz, key.sy);
+      this.directory.delete(dk);
+      this.committedDirectoryKeys.delete(dk);
+      this.knownCommittedMeta.delete(dk);
+      this.extraResidency.delete(dk);
+    }
+    this.directoryTotals = {
+      sections: totals.sections,
+      observedCells: totals.observedCells,
+      paletteEntries: totals.paletteEntries,
+      bytes: totals.bytes,
+    };
+    this.committedMaxSeqValue = totals.maxSeq;
+    this.directorySeqOrder = null;
+    for (const key of keys) this.bumpResidencyGeneration(key.dim, key.cx, key.cz, key.sy);
   }
 
   /**
