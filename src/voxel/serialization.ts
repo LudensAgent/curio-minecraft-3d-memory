@@ -1,19 +1,13 @@
 /**
- * Versioned persisted form of one voxel section (design §4 / §9).
+ * Versioned SQLite JSON payload of one voxel section (design §4 / §9).
  *
- * v2 stores the palette + packed cells + history/risk bitmaps + compact per-cell
- * evidence metadata. The block state is **not** repeated per cell: it is
- * reconstructed from `palette[cells[index]]`. `explored`/`stale` are persisted
- * explicitly for a fast, self-contained decode; they must agree with the
- * evidence and are re-derived on restore.
- *
- * v1 payloads (the previous format, where each evidence record embedded a full
- * observation) are still decoded: their state is validated against the palette
- * and then dropped. This module is the integration point for persistence; the
- * SQLite worker must switch its encoder/decoder to these functions to persist
- * v2 (including the history bitmaps).
+ * v3 retains the v2 palette, packed cells and bitmaps, and compresses the
+ * evidence columns. Block states are reconstructed from the palette on restore.
+ * The decoder still accepts v1 (observations with inline state) and both forms
+ * of v2 (nested observations or short per-cell metadata objects).
  */
 
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import {
   SECTION_CELL_COUNT,
   VOXEL_SECTION_PAYLOAD_VERSION,
@@ -62,7 +56,7 @@ export interface VoxelCellPayloadV2 {
 
 /** Persisted v2 section payload. */
 export interface VoxelSectionPayloadV2 {
-  v: typeof VOXEL_SECTION_PAYLOAD_VERSION;
+  v: 2;
   /**
    * Minecraft game version this section was written under, or
    * `UNKNOWN_GAME_VERSION` when the caller supplied no explicit version. Payloads
@@ -90,7 +84,41 @@ export interface VoxelSectionPayloadV2 {
   rr?: number;
 }
 
+/** Persisted v3 section payload. */
+export interface VoxelSectionPayloadV3 extends Omit<VoxelSectionPayloadV2, 'v' | 'evidence'> {
+  v: typeof VOXEL_SECTION_PAYLOAD_VERSION;
+  evidence: {
+    /** Interned session, source, evidence kind, action, freshness and stale reason strings. */
+    strings: string[];
+    /** Base64 of raw DEFLATE over the fixed-width little-endian columns below. */
+    columns: string;
+  };
+}
+
 const BITMAP_BYTES = SECTION_CELL_COUNT / 8;
+
+// Each offset is multiplied by the cell count. Adjacent values of one column
+// are stored together, in snapshot order. String indices are int16 (-1 denotes
+// absence); optional float64s use NaN. Float64 preserves finite JS numbers
+// exactly, including fractional times, large integers and signed zero.
+const COLUMN = {
+  index: 0,           // uint16
+  stateComplete: 2,   // uint8
+  kind: 3,            // int16
+  source: 5,
+  sessionId: 7,
+  actionId: 9,
+  freshness: 11,
+  staleReason: 13,
+  observedAt: 15,     // float64
+  worldTick: 23,
+  observationId: 31,
+  sequence: 39,
+  revision: 47,
+  validUntil: 55,
+} as const;
+const EVIDENCE_BYTES_PER_CELL = COLUMN.validUntil + 8;
+const STRING_COLUMNS = 6;
 
 /**
  * Explicit marker for a payload/record whose Minecraft game version was never
@@ -111,13 +139,13 @@ export const UNKNOWN_GAME_VERSION = 'unknown';
 export function readVoxelSectionGameVersion(payload: unknown): string | null {
   if (payload === null || typeof payload !== 'object') return null;
   const raw = payload as { v?: unknown; gv?: unknown };
-  if (raw.v !== VOXEL_SECTION_PAYLOAD_VERSION) return null;
+  if (raw.v !== 2 && raw.v !== VOXEL_SECTION_PAYLOAD_VERSION) return null;
   if (raw.gv === undefined) return null;
   return requireString(raw.gv, 'gv');
 }
 
 /**
- * Encode one snapshot section as its v2 persisted payload.
+ * Encode one snapshot section as its v3 persisted payload.
  *
  * `gameVersion` is the Minecraft game version the caller observed the section
  * under. When it is omitted the payload records `UNKNOWN_GAME_VERSION` rather
@@ -126,12 +154,42 @@ export function readVoxelSectionGameVersion(payload: unknown): string | null {
 export function encodeVoxelSectionPayload(
   section: VoxelSectionSnapshot,
   gameVersion?: string,
-): VoxelSectionPayloadV2 {
+): VoxelSectionPayloadV3 {
   const explored = new Uint8Array(BITMAP_BYTES);
   const stale = new Uint8Array(BITMAP_BYTES);
-  for (const cell of section.evidence) {
-    setBit(explored, cell.index, true);
-    if (cell.evidence.freshness === 'STALE') setBit(stale, cell.index, true);
+  const count = section.evidence.length;
+  if (count > SECTION_CELL_COUNT) {
+    throw new Error('voxel section payload has too many evidence cells');
+  }
+  const columns = Buffer.allocUnsafe(count * EVIDENCE_BYTES_PER_CELL);
+  const strings = new Map<string, number>();
+  const intern = (value: string | undefined) => {
+    if (value === undefined) return -1;
+    const known = strings.get(value);
+    if (known !== undefined) return known;
+    const index = strings.size;
+    strings.set(value, index);
+    return index;
+  };
+  for (const [row, { index, evidence }] of section.evidence.entries()) {
+    setBit(explored, index, true);
+    if (evidence.freshness === 'STALE') setBit(stale, index, true);
+    const narrow = row * 2;
+    const wide = row * 8;
+    columns.writeUInt16LE(index, COLUMN.index * count + narrow);
+    columns.writeUInt8(Number(evidence.stateComplete), COLUMN.stateComplete * count + row);
+    columns.writeInt16LE(intern(evidence.evidence), COLUMN.kind * count + narrow);
+    columns.writeInt16LE(intern(evidence.source), COLUMN.source * count + narrow);
+    columns.writeInt16LE(intern(evidence.sessionId), COLUMN.sessionId * count + narrow);
+    columns.writeInt16LE(intern(evidence.actionId), COLUMN.actionId * count + narrow);
+    columns.writeInt16LE(intern(evidence.freshness), COLUMN.freshness * count + narrow);
+    columns.writeInt16LE(intern(evidence.staleReason), COLUMN.staleReason * count + narrow);
+    columns.writeDoubleLE(evidence.observedAt, COLUMN.observedAt * count + wide);
+    columns.writeDoubleLE(evidence.observedWorldTick ?? NaN, COLUMN.worldTick * count + wide);
+    columns.writeDoubleLE(evidence.originObservationId ?? NaN, COLUMN.observationId * count + wide);
+    columns.writeDoubleLE(evidence.sequence, COLUMN.sequence * count + wide);
+    columns.writeDoubleLE(evidence.revision, COLUMN.revision * count + wide);
+    columns.writeDoubleLE(evidence.validUntil, COLUMN.validUntil * count + wide);
   }
   return {
     v: VOXEL_SECTION_PAYLOAD_VERSION,
@@ -148,30 +206,18 @@ export function encodeVoxelSectionPayload(
     stale: encodeBase64(stale),
     risk: encodeBase64(section.risk ?? new Uint8Array(BITMAP_BYTES)),
     modified: encodeBase64(section.modified ?? new Uint8Array(BITMAP_BYTES)),
-    evidence: section.evidence.map((cell) => ({
-      i: cell.index,
-      sc: cell.evidence.stateComplete,
-      e: cell.evidence.evidence,
-      at: cell.evidence.observedAt,
-      wt: cell.evidence.observedWorldTick,
-      s: cell.evidence.source,
-      ses: cell.evidence.sessionId,
-      oid: cell.evidence.originObservationId,
-      seq: cell.evidence.sequence,
-      act: cell.evidence.actionId,
-      r: cell.evidence.revision,
-      f: cell.evidence.freshness,
-      sr: cell.evidence.staleReason,
-      vu: cell.evidence.validUntil,
-    })),
+    evidence: {
+      strings: [...strings.keys()],
+      columns: deflateRawSync(columns, { level: 1 }).toString('base64'),
+    },
     revision: section.revision,
     ...(section.retiredRevision ? { rr: section.retiredRevision } : {}),
   };
 }
 
 /**
- * Decode a persisted payload (v2) or migrate a previous v1 payload into the
- * current in-memory snapshot form. Structural validation happens here; semantic
+ * Decode v1, v2 or v3 into the current in-memory snapshot form.
+ * Structural validation happens here; semantic
  * validation (scope, canonical state, revision sums) happens once in
  * `restoreVoxelSection`.
  */
@@ -181,13 +227,13 @@ export function decodeVoxelSectionPayload(payload: unknown): VoxelSectionSnapsho
   }
   const raw = payload as Record<string, unknown>;
   if (raw.v === 1) return migrateV1Payload(raw);
-  if (raw.v !== VOXEL_SECTION_PAYLOAD_VERSION) {
+  if (raw.v !== 2 && raw.v !== VOXEL_SECTION_PAYLOAD_VERSION) {
     throw new Error(`unsupported voxel section payload version: ${String(raw.v)}`);
   }
   // Older 0.8.x builds wrote a v2 payload without the explicit explored/stale
   // bitmaps and with `e.observation` nested under each cell. It is still a v2
   // row, so migrate it rather than rejecting a database the agent already has.
-  if (raw.explored === undefined) return migrateLegacyV2Payload(raw);
+  if (raw.v === 2 && raw.explored === undefined) return migrateLegacyV2Payload(raw);
   const dim = requireString(raw.dim, 'dim');
   const cx = requireInteger(raw.cx, 'cx');
   const cz = requireInteger(raw.cz, 'cz');
@@ -212,10 +258,7 @@ export function decodeVoxelSectionPayload(payload: unknown): VoxelSectionSnapsho
   if (cells.length !== Math.ceil((SECTION_CELL_COUNT * bits) / 8)) {
     throw new Error(`voxel section payload cells length ${cells.length} does not match bits ${bits}`);
   }
-  if (!Array.isArray(raw.evidence)) {
-    throw new Error('voxel section payload evidence must be an array');
-  }
-  const evidence = raw.evidence.map((cell) => decodeV2Cell(cell));
+  const evidence = raw.v === 2 ? decodeV2Evidence(raw.evidence) : decodeV3Evidence(raw.evidence);
   const retiredRevision = raw.rr === undefined ? 0 : requireInteger(raw.rr, 'rr');
   return {
     dim,
@@ -232,6 +275,67 @@ export function decodeVoxelSectionPayload(payload: unknown): VoxelSectionSnapsho
     risk,
     ...(retiredRevision > 0 ? { retiredRevision } : {}),
   };
+}
+
+function decodeV3Evidence(raw: unknown): VoxelCellSnapshot[] {
+  if (raw === null || typeof raw !== 'object') {
+    throw new Error('voxel section v3 evidence must be an object');
+  }
+  const { columns, strings } = raw as { columns?: unknown; strings?: unknown };
+  const encoded = requireString(columns, 'evidence.columns');
+  // The maximum decoded byte length follows directly from the section geometry.
+  const data = inflateRawSync(requireBase64(encoded), {
+    maxOutputLength: SECTION_CELL_COUNT * EVIDENCE_BYTES_PER_CELL,
+  });
+  const count = data.length / EVIDENCE_BYTES_PER_CELL;
+  if (!Number.isInteger(count)) {
+    throw new Error('voxel section v3 evidence columns have an invalid length');
+  }
+  if (!Array.isArray(strings) || strings.length > count * STRING_COLUMNS) {
+    throw new Error('voxel section v3 evidence has an invalid string table');
+  }
+  const table = strings.map((value) => requireString(value, 'evidence.strings entry'));
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const readString = (column: number, row: number, optional = false) => {
+    const index = view.getInt16(column * count + row * 2, true);
+    if (optional && index === -1) return undefined;
+    const value = table[index];
+    if (value === undefined) throw new Error('voxel section v3 evidence string index is out of range');
+    return value;
+  };
+
+  return Array.from({ length: count }, (_, row) => {
+    const stateComplete = view.getUint8(COLUMN.stateComplete * count + row);
+    if (stateComplete > 1) throw new Error('voxel section v3 stateComplete must be 0 or 1');
+    const wide = row * 8;
+    const worldTick = view.getFloat64(COLUMN.worldTick * count + wide, true);
+    const observationId = view.getFloat64(COLUMN.observationId * count + wide, true);
+    return {
+      index: view.getUint16(COLUMN.index * count + row * 2, true),
+      evidence: {
+        stateComplete: stateComplete === 1,
+        evidence: readString(COLUMN.kind, row) as EvidenceKind,
+        observedAt: requireNumber(view.getFloat64(COLUMN.observedAt * count + wide, true), 'at'),
+        observedWorldTick: Number.isNaN(worldTick) ? undefined : requireNumber(worldTick, 'wt'),
+        source: readString(COLUMN.source, row) as ObservationSource,
+        sessionId: readString(COLUMN.sessionId, row)!,
+        originObservationId: Number.isNaN(observationId) ? undefined : requireInteger(observationId, 'oid'),
+        sequence: requireNumber(view.getFloat64(COLUMN.sequence * count + wide, true), 'seq'),
+        actionId: readString(COLUMN.actionId, row, true),
+        revision: requireInteger(view.getFloat64(COLUMN.revision * count + wide, true), 'r'),
+        freshness: readString(COLUMN.freshness, row) as Freshness,
+        staleReason: readString(COLUMN.staleReason, row, true) as VoxelCellEvidenceSnapshot['staleReason'],
+        validUntil: requireNumber(view.getFloat64(COLUMN.validUntil * count + wide, true), 'vu'),
+      },
+    };
+  });
+}
+
+function decodeV2Evidence(raw: unknown): VoxelCellSnapshot[] {
+  if (!Array.isArray(raw)) {
+    throw new Error('voxel section payload evidence must be an array');
+  }
+  return raw.map((cell) => decodeV2Cell(cell));
 }
 
 function decodeV2Cell(raw: unknown): VoxelCellSnapshot {
@@ -501,55 +605,17 @@ export function voxelSectionPayloadId(key: SectionKey): string {
   return JSON.stringify([key.dim, key.cx, key.cz, key.sy]);
 }
 
-// --- base64 (pure JS; the core does not depend on Buffer) ----------------------
-
-const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-const BASE64_INDEX = new Map<string, number>(
-  [...BASE64_ALPHABET].map((char, index) => [char, index]),
-);
-
 function encodeBase64(bytes: Uint8Array): string {
-  const out: string[] = [];
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i]!;
-    const b1 = bytes[i + 1];
-    const b2 = bytes[i + 2];
-    out.push(BASE64_ALPHABET[b0 >>> 2]!);
-    out.push(BASE64_ALPHABET[((b0 & 0x03) << 4) | ((b1 ?? 0) >>> 4)]!);
-    if (b1 === undefined) {
-      out.push('==');
-    } else {
-      out.push(BASE64_ALPHABET[((b1 & 0x0f) << 2) | ((b2 ?? 0) >>> 6)]!);
-      out.push(b2 === undefined ? '=' : BASE64_ALPHABET[b2 & 0x3f]!);
-    }
-  }
-  return out.join('');
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
 }
 
 function decodeBase64(text: string): Uint8Array {
-  if (text.length % 4 !== 0) {
-    throw new Error('voxel section payload base64 length is not a multiple of 4');
-  }
-  const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0;
-  const out = new Uint8Array((text.length / 4) * 3 - padding);
-  let offset = 0;
-  for (let i = 0; i < text.length; i += 4) {
-    const c0 = base64Value(text[i]!);
-    const c1 = base64Value(text[i + 1]!);
-    const c2 = text[i + 2] === '=' ? 0 : base64Value(text[i + 2]!);
-    const c3 = text[i + 3] === '=' ? 0 : base64Value(text[i + 3]!);
-    const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
-    if (offset < out.length) out[offset++] = (triple >>> 16) & 0xff;
-    if (offset < out.length) out[offset++] = (triple >>> 8) & 0xff;
-    if (offset < out.length) out[offset++] = triple & 0xff;
-  }
-  return out;
+  return Uint8Array.from(requireBase64(text));
 }
 
-function base64Value(char: string): number {
-  const value = BASE64_INDEX.get(char);
-  if (value === undefined) {
-    throw new Error(`voxel section payload has an invalid base64 character "${char}"`);
+function requireBase64(text: string): Buffer {
+  if (text.length % 4 !== 0 || /[^A-Za-z0-9+/=]|=[^=]|={3}/.test(text)) {
+    throw new Error('voxel section payload has invalid base64');
   }
-  return value;
+  return Buffer.from(text, 'base64');
 }
