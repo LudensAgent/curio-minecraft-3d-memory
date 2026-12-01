@@ -101,6 +101,8 @@ export interface LandSearchRequest {
   geometryLimits?: Partial<LandLimits>;
   /** Default distance uses every goal dimension; horizontal and zero remain available for comparison. */
   heuristic?: 'distance' | 'horizontal' | 'zero';
+  /** Finite heuristic multiplier in [1, 4], default 1. Higher weights can trade optimality for fewer expansions. */
+  heuristicWeight?: number;
   signal?: AbortSignal;
   /** Budget clock; evidence freshness is evaluated at the entry point's `now` argument. */
   clock?: () => number;
@@ -405,6 +407,10 @@ function* searchChunks(
   if (evidenceMode !== 'current' && evidenceMode !== 'remembered') throw new Error('unsupported land search evidence mode');
   const heuristicMode = request.heuristic ?? 'distance';
   if (heuristicMode !== 'distance' && heuristicMode !== 'horizontal' && heuristicMode !== 'zero') throw new Error('unsupported land search heuristic');
+  const { heuristicWeight = 1 } = request;
+  if (!Number.isFinite(heuristicWeight) || heuristicWeight < 1 || heuristicWeight > 4) {
+    throw new Error('land search heuristicWeight must be a finite number between 1 and 4');
+  }
   const allowed = new Set(request.allowed ?? ['walk', 'step', 'drop']);
   if ([...allowed].some((kind) => kind !== 'walk' && kind !== 'step' && kind !== 'drop' && kind !== 'jump' && kind !== 'ladder')) {
     throw new Error('land search supports walk, step, drop, jump and ladder geometry only');
@@ -860,8 +866,9 @@ function* searchChunks(
 
   const startNode: SearchNode = { point: start, g: 0, parent: null, via: null };
   const nodes = new Map<string, SearchNode>([[keyOf(start), startNode]]);
+  const closed = heuristicWeight > 1 ? new Set<string>() : null;
   const open = new MinHeap();
-  open.push({ key: keyOf(start), g: 0, f: heuristic(start) });
+  open.push({ key: keyOf(start), g: 0, f: heuristicWeight * heuristic(start) });
   closest = startNode;
   closestMetric = remainingMetric(start);
   let found: SearchNode | null = null;
@@ -876,6 +883,10 @@ function* searchChunks(
       const head = open.pop()!;
       const node = nodes.get(head.key)!;
       if (head.g !== node.g) continue;
+      if (closed !== null) {
+        if (closed.has(head.key)) continue;
+        closed.add(head.key);
+      }
       if (reached(node.point)) { found = node; break; }
       stats.nodesExpanded += 1;
       request.onExpand?.({ ...node.point });
@@ -1028,6 +1039,10 @@ function* searchChunks(
           throw new Error('land search edge policy produced non-finite accumulated path cost');
         }
         const key = keyOf(to);
+        if (closed !== null && closed.has(key)) {
+          yield* pause();
+          return 'ok';
+        }
         const previous = nodes.get(key);
         if (previous === undefined || g < previous.g) {
           if (previous === undefined && nodes.size >= maxNodes) { budget = 'nodes'; return 'stop'; }
@@ -1047,7 +1062,7 @@ function* searchChunks(
             closest = next;
             closestMetric = metric;
           }
-          open.push({ key, g, f: g + heuristic(to) });
+          open.push({ key, g, f: g + heuristicWeight * heuristic(to) });
         }
         yield* pause();
         return 'ok';

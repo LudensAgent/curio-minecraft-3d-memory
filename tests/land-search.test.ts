@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchLandRoute, searchLandRouteAsync } from '../src/navigation/index.js';
 import type { LandSearchRequest } from '../src/navigation/index.js';
-import { evaluateRememberedWalkStep, evaluateWalkStep } from '../src/traversability/step.js';
+import { evaluateRememberedWalkStep, evaluateWalkStep, evaluateWalkTo } from '../src/traversability/step.js';
 import type { CollisionShapeProvider } from '../src/traversability/collision-shape.js';
 import { evaluateRememberedLandTransition, resolveLandLimits } from '../src/traversability/land-transition.js';
 import { VoxelMap } from '../src/voxel/voxel-map.js';
@@ -496,6 +496,12 @@ describe('bounded voxel land search', () => {
 });
 
 describe('A* cost and cooperative work', () => {
+  it.each([0.99, 4.01, NaN, Infinity, -Infinity, null, '2'])('rejects an invalid heuristic weight (%s)', (weight) => {
+    const query = request({ heuristicWeight: weight as number });
+    expect(() => searchLandRoute(terrain(flat()), query, 2000))
+      .toThrow(/heuristicWeight must be a finite number between 1 and 4/);
+  });
+
   it.each([
     { heights: [4, 0], cost: 6 },
     { heights: [0, 0.5, 1, 0.5, 0], cost: 10 },
@@ -504,12 +510,44 @@ describe('A* cost and cooperative work', () => {
     for (const arrival of [{ kind: 'exact' as const }, { kind: 'near' as const, radius: 0, coordinates: 'cell' as const }]) {
       const query = request({ body: bodyAt(0.5, heights[0]!, 0.5), to: { x: heights.length - 0.5, y: heights.at(-1)!, z: 0.5 }, arrival });
       const result = searchLandRoute(map, query, 2000);
+      const unitWeight = searchLandRoute(map, { ...query, heuristicWeight: 1 }, 2000);
       const reference = searchLandRoute(map, { ...query, heuristic: 'zero' }, 2000);
       expect(result.status).toBe('FOUND');
-      expect(reference.status).toBe('FOUND');
+      expect(result.points).toEqual(heights.map((y, x) => ({ x: x + 0.5, y, z: 0.5 })));
       expect(result.cost).toBe(cost);
-      expect(result.cost).toBe(reference.cost);
+      expect(unitWeight.status).toBe('FOUND');
+      expect(unitWeight.points).toEqual(result.points);
+      expect(unitWeight.transitions).toEqual(result.transitions);
+      expect(unitWeight.cost).toBe(cost);
+      expect(reference.status).toBe('FOUND');
+      expect(reference.cost).toBe(cost);
     }
+  });
+
+  it('finds a valid long detour with at least 50% fewer expansions at weight 1.75', () => {
+    const map = terrain(Array.from({ length: 121 }, (_, x) => x).flatMap((x) =>
+      Array.from({ length: 21 }, (_, z) => ({
+        x, z, height: x === 60 && z < 15 ? 3 : 0,
+      })),
+    ));
+    const query = request({
+      body: bodyAt(0.5, 0, 6.5), to: { x: 120.5, y: 0, z: 6.5 },
+      allowed: ['walk'], maxDrop: 0, maxNodes: 4096, maxEdges: 32768, clock: () => 1000,
+    });
+    const optimal = searchLandRoute(map, { ...query, heuristicWeight: 1 }, 2000);
+    const weighted = searchLandRoute(map, { ...query, heuristicWeight: 1.75 }, 2000);
+    expect(optimal.status).toBe('FOUND');
+    expect(weighted.status).toBe('FOUND');
+    expect(weighted.points[0]).toEqual(query.body.feet);
+    expect(weighted.points.at(-1)).toEqual(query.to);
+    expect(weighted.points.some(({ x, z }) => x === 60.5 && z >= 15.5)).toBe(true);
+    expect(weighted.transitions).toHaveLength(weighted.points.length - 1);
+    weighted.transitions.forEach((transition, index) => {
+      expect(transition).toMatchObject({ kind: 'walk', from: weighted.points[index], to: weighted.points[index + 1] });
+      const step = stepQuery({ body: { ...query.body, feet: transition.from } });
+      expect(evaluateWalkTo(map, step, transition.to, fakeProvider, 2000).status).toBe('OPEN');
+    });
+    expect(weighted.stats.nodesExpanded).toBeLessThanOrEqual(optimal.stats.nodesExpanded / 2);
   });
 
   it('avoids expanding the high plateau while preserving the optimal downhill near-cell route', () => {
@@ -572,9 +610,14 @@ describe('A* cost and cooperative work', () => {
     const map = terrain(columns);
     const astar = searchLandRoute(map, query, 2000);
     const dijkstra = searchLandRoute(map, { ...query, heuristic: 'zero' }, 2000);
+    const weightedZero = searchLandRoute(map, { ...query, heuristic: 'zero', heuristicWeight: 2 }, 2000);
     expect(astar.status).toBe('FOUND');
     expect(astar.cost).toBeCloseTo(expected, 9);
     expect(dijkstra.cost).toBeCloseTo(expected, 9);
+    expect(weightedZero.status).toBe('FOUND');
+    expect(weightedZero.cost).toBeCloseTo(expected, 9);
+    expect(weightedZero.points).toEqual(dijkstra.points);
+    expect(weightedZero.stats.nodesExpanded).toBe(dijkstra.stats.nodesExpanded);
     expect(astar.stats.nodesExpanded).toBeLessThanOrEqual(astar.stats.nodesReached);
   });
 
