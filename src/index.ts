@@ -276,6 +276,8 @@ export type {
   LegacyStoreSummary,
   OpenSpatialSessionOptions,
   PersistenceErrorKind,
+  PruneRejectionReason,
+  PruneSectionsResult,
   SessionLifecycle,
   SnapshotLimits,
   SpatialCheckpointResult,
@@ -297,6 +299,8 @@ export {
 export type {
   ContainerAnchorFact,
   FactCheckpointSnapshot,
+  FactCompactionOptions,
+  FactCompactionResult,
   FactGoneEvidence,
   FactLocation,
   FactMigrationState,

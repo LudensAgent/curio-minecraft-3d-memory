@@ -585,6 +585,22 @@ export interface LoadSectionsResult {
   missing: SectionKey[];
 }
 
+/** Why one requested key was not pruned. */
+export type PruneRejectionReason = 'resident' | 'dirty' | 'pinned' | 'not_found';
+
+/** Max sections accepted by one `pruneSections` call (session and worker share it). */
+export const MAX_PRUNE_SECTIONS = 512;
+
+/** Result of `SpatialSession.pruneSections`. */
+export interface PruneSectionsResult {
+  /** Committed sections whose rows were removed. */
+  deleted: SectionKey[];
+  /** Requested keys left untouched, with the reason. */
+  rejected: { key: SectionKey; reason: PruneRejectionReason }[];
+  /** Authoritative committed directory totals after the prune. */
+  totals: VoxelDirectorySummary;
+}
+
 /** First resource whose source-cell version could not be confirmed on disk. */
 export interface FactSourceGap {
   resourceId: string;
@@ -721,6 +737,14 @@ export interface SpatialSession {
    * materialized in memory; each call reads only one `seq > after` page.
    */
   directoryPage(options?: { after?: number; limit?: number }): Promise<VoxelDirectoryPage>;
+  /** Cheap read-only committed directory totals (manual mode; zeros in eager). */
+  voxelDirectoryStats(): VoxelDirectorySummary;
+  /**
+   * Remove committed, currently non-resident sections (manual loading only).
+   * Never touches resident or pinned sections; the returned totals are the
+   * worker's authoritative committed counts after the delete.
+   */
+  pruneSections(keys: readonly SectionKey[]): Promise<PruneSectionsResult>;
   /** Explicitly load committed sections into memory (manual mode only). */
   loadSections(keys: readonly SectionKey[]): Promise<LoadSectionsResult>;
   /**
@@ -874,6 +898,13 @@ export type WorkerRequest =
       keys: { dim: string; cx: number; cz: number; sy: number }[];
     }
   | {
+      type: 'prune_sections';
+      requestId: number;
+      worldId: string;
+      /** Distinct committed section keys to delete. */
+      keys: { dim: string; cx: number; cz: number; sy: number }[];
+    }
+  | {
       type: 'query_actions';
       requestId: number;
       worldId: string;
@@ -941,6 +972,15 @@ export type WorkerResponse =
       page: VoxelDirectoryPage;
     }
   | {
+      type: 'prune_sections_ok';
+      requestId: number;
+      deleted: SectionKey[];
+      /** Requested keys with no committed row at delete time. */
+      notFound: SectionKey[];
+      /** Committed totals after the delete. */
+      totals: VoxelDirectorySummary;
+    }
+  | {
       type: 'load_ok';
       requestId: number;
       /** Decoded payloads for the requested keys that had a committed record. */
@@ -968,6 +1008,8 @@ export type WorkerResponse =
       checkpointId: string;
       /** Actual committed payload octet_length per section, for the directory's exact byte count. */
       voxelBytes: { dim: string; cx: number; cz: number; sy: number; bytes: number }[];
+      /** Highest committed section seq after this checkpoint (-1 when empty). */
+      voxelMaxSeq: number;
       /** Committed journal row count/bytes for this world after the transaction. */
       journalRecordCount: number;
       journalRecordBytes: number;

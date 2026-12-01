@@ -26,6 +26,7 @@ import type {
 } from '../../voxel/residency.js';
 import { jsonEscapedByteLength } from '../../bytes.js';
 import {
+  MAX_PRUNE_SECTIONS,
   PersistenceError,
   resolveJournalLimits,
   resolveLedgerLimits,
@@ -52,6 +53,7 @@ import type {
   MeasureSectionsResult,
   OpenSpatialSessionOptions,
   PendingJournalSnapshot,
+  PruneSectionsResult,
   ResolvedJournalLimits,
   ResolvedLedgerLimits,
   ResolvedSnapshotLimits,
@@ -84,7 +86,7 @@ import type { VoxelCheckpointSnapshot, VoxelSectionSnapshot } from '../../voxel/
 import { estimateVoxelSectionResidentBytesFromSnapshot } from '../../voxel/snapshot.js';
 
 interface PendingRequest {
-  kind: 'open' | 'checkpoint' | 'load' | 'directory' | 'query' | 'close';
+  kind: 'open' | 'checkpoint' | 'load' | 'directory' | 'prune' | 'query' | 'close';
   resolve: (value: unknown) => void;
   reject: (e: PersistenceError) => void;
   timer?: NodeJS.Timeout;
@@ -180,7 +182,7 @@ class SpatialSessionImpl implements SpatialSession {
   }
 
   get busy(): boolean {
-    return this.inFlight !== null || this.loadInFlight || this.workingSetLock || this.queryInFlight;
+    return this.inFlight !== null || this.loadInFlight || this.pruneInFlight || this.workingSetLock || this.queryInFlight;
   }
 
   readonly journal: JournalController;
@@ -200,6 +202,7 @@ class SpatialSessionImpl implements SpatialSession {
   private pending = new Map<number, PendingRequest>();
   private inFlight: InFlightCheckpoint | null = null;
   private loadInFlight = false;
+  private pruneInFlight = false;
   private queryInFlight = false;
   private activeQuery: Promise<unknown> | null = null;
   /** Session-wide operation gate shared by working-set managers and direct load/save. */
@@ -394,7 +397,7 @@ class SpatialSessionImpl implements SpatialSession {
     if (this.lifecycleField === 'closed') {
       throw new PersistenceError('closed', 'session is closed; new checkpoints are not accepted');
     }
-    if (this.inFlight !== null || this.loadInFlight || this.workingSetLock || this.queryInFlight) {
+    if (this.inFlight !== null || this.loadInFlight || this.pruneInFlight || this.workingSetLock || this.queryInFlight) {
       throw new PersistenceError('busy', 'a persistence request is already in flight');
     }
     if (options.deadlineMs !== undefined
@@ -621,6 +624,11 @@ class SpatialSessionImpl implements SpatialSession {
     return this.voxel.sectionResidency(key);
   }
 
+  /** Cheap read-only committed directory totals (manual mode; zeros in eager). */
+  voxelDirectoryStats(): VoxelDirectorySummary {
+    return this.voxel.committedDirectorySummary;
+  }
+
   async directoryPage(options: { after?: number; limit?: number } = {}): Promise<VoxelDirectoryPage> {
     if (this.voxelLoadingField !== 'manual') {
       throw new PersistenceError('invalid_argument', 'directoryPage requires voxelLoading "manual"');
@@ -655,11 +663,63 @@ class SpatialSessionImpl implements SpatialSession {
     });
   }
 
+  async pruneSections(keys: readonly SectionKey[]): Promise<PruneSectionsResult> {
+    if (this.lifecycleField === 'closing') {
+      throw new PersistenceError('closing', 'session is closing; prune is not accepted');
+    }
+    if (this.lifecycleField === 'closed') {
+      throw new PersistenceError('closed', 'session is closed; prune is not accepted');
+    }
+    if (this.voxelLoadingField !== 'manual') {
+      throw new PersistenceError('invalid_argument', 'pruneSections requires voxelLoading "manual"');
+    }
+    const deduped = this.validateAndDedupeKeys(keys);
+    if (deduped.length > MAX_PRUNE_SECTIONS) {
+      throw new PersistenceError(
+        'invalid_argument',
+        `prune request has ${deduped.length} sections, exceeding the ${MAX_PRUNE_SECTIONS}-section batch limit`,
+      );
+    }
+    if (this.busy) throw new PersistenceError('busy', 'a persistence request is already in flight');
+    this.acquireWorkingSetOperation();
+    this.pruneInFlight = true;
+    try {
+      const rejected: PruneSectionsResult['rejected'] = [];
+      const eligible: SectionKey[] = [];
+      for (const key of deduped) {
+        const { residency } = this.voxel.sectionResidency(key);
+        if (residency === 'resident') {
+          rejected.push({ key, reason: this.voxel.isPendingSave(key) ? 'dirty' : 'resident' });
+        } else if (this.voxel.isPinned(key)) {
+          rejected.push({ key, reason: 'pinned' });
+        } else if (residency === 'no_record') {
+          rejected.push({ key, reason: 'not_found' });
+        } else {
+          eligible.push(key);
+        }
+      }
+      if (eligible.length === 0) return { deleted: [], rejected, totals: this.voxel.committedDirectorySummary };
+      const result = await this.requestPruneSections(eligible);
+      this.voxel.pruneCommittedDirectory(result.deleted, result.totals);
+      return {
+        deleted: result.deleted,
+        rejected: [...rejected, ...result.notFound.map((key) => ({ key, reason: 'not_found' as const }))],
+        totals: result.totals,
+      };
+    } finally {
+      this.pruneInFlight = false;
+      this.releaseWorkingSetOperation();
+    }
+  }
+
   unloadSections(keys: readonly SectionKey[]): UnloadSectionsResult {
     return this.voxel.unloadSections(keys);
   }
 
   pinSections(keys: readonly SectionKey[]): { token: string; keys: SectionKey[] } {
+    // Pinning during prune would race the committed-row delete: the pin was meant
+    // to protect exactly the sections being forgotten.
+    if (this.pruneInFlight) throw new PersistenceError('busy', 'a prune is in flight');
     return this.voxel.pinSections(keys);
   }
 
@@ -698,7 +758,7 @@ class SpatialSessionImpl implements SpatialSession {
     if (this.lifecycleField === 'closed') {
       throw new PersistenceError('closed', 'session is closed; new loads are not accepted');
     }
-    if (this.inFlight !== null || this.loadInFlight || this.queryInFlight) {
+    if (this.inFlight !== null || this.loadInFlight || this.pruneInFlight || this.queryInFlight) {
       throw new PersistenceError('busy', 'a persistence request is already in flight');
     }
 
@@ -733,6 +793,7 @@ class SpatialSessionImpl implements SpatialSession {
 
   /** Install already-measured snapshots; every abandon path marks them load_failed. */
   installSections(sections: readonly VoxelSectionSnapshot[]): SectionKey[] {
+    if (this.pruneInFlight) throw new PersistenceError('busy', 'a prune is in flight');
     const keys: SectionKey[] = sections.map((s) => ({ worldId: this.worldId, dim: s.dim, cx: s.cx, cz: s.cz, sy: s.sy }));
     const fail = (error: PersistenceError): never => {
       this.voxel.markLoadFailed(keys);
@@ -986,6 +1047,24 @@ class SpatialSessionImpl implements SpatialSession {
     });
   }
 
+  private requestPruneSections(keys: SectionKey[]): Promise<{
+    deleted: SectionKey[];
+    notFound: SectionKey[];
+    totals: VoxelDirectorySummary;
+  }> {
+    const requestId = this.nextRequestId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.onTimeout(requestId), this.timeoutMs);
+      this.pending.set(requestId, { kind: 'prune', resolve: resolve as (value: unknown) => void, reject, timer });
+      this.worker!.postMessage({
+        type: 'prune_sections',
+        requestId,
+        worldId: this.worldId,
+        keys: keys.map((k) => ({ dim: k.dim, cx: k.cx, cz: k.cz, sy: k.sy })),
+      } satisfies WorkerRequest);
+    });
+  }
+
   private assertJournalAccepting(): void {
     if (this.lifecycleField === 'closing') {
       throw new PersistenceError('closing', 'session is closing; journal records are not accepted');
@@ -1203,6 +1282,12 @@ class SpatialSessionImpl implements SpatialSession {
         return;
       }
       entry.resolve(msg.page);
+    } else if (entry.kind === 'prune') {
+      if (msg.type !== 'prune_sections_ok') {
+        entry.reject(new PersistenceError('data', 'unexpected worker response to prune'));
+        return;
+      }
+      entry.resolve({ deleted: msg.deleted, notFound: msg.notFound, totals: msg.totals });
     } else if (entry.kind === 'query') {
       if (msg.type !== 'query_actions_ok' && msg.type !== 'query_events_ok') {
         entry.reject(new PersistenceError('data', 'unexpected worker response to journal query'));
@@ -1236,6 +1321,7 @@ class SpatialSessionImpl implements SpatialSession {
         // baseline and its rows carry exactly this session's version.
         this.restoredGameVersion = this.gameVersionField ?? UNKNOWN_GAME_VERSION;
       }
+      this.voxel.setCommittedMaxSeq(okMsg.voxelMaxSeq);
       this.voxelBaselineEstablished = true;
       // A split batch may confirm an older revision after a newer one; the
       // confirmed marker only advances, while per-key pending state decides dirty.
@@ -1316,14 +1402,14 @@ class SpatialSessionImpl implements SpatialSession {
       void this.terminateWorker();
       return;
     }
-    if (entry.kind === 'load' || entry.kind === 'query') {
+    if (entry.kind === 'load' || entry.kind === 'prune' || entry.kind === 'query') {
       // A read timeout is distinct from an unconfirmed save (no checkpoint id is
       // fabricated), but the worker may still be running the slow read — so the
       // session must not accept new requests that would queue behind it. Poison and
       // terminate, exactly like a checkpoint timeout, to avoid an unbounded queue.
       const error = new PersistenceError(
         'timeout',
-        entry.kind === 'load' ? 'section load did not complete within timeout' : 'journal query did not complete within timeout',
+        entry.kind === 'load' ? 'section load did not complete within timeout' : entry.kind === 'prune' ? 'section prune did not complete within timeout' : 'journal query did not complete within timeout',
       );
       this.lastError = error;
       this.lifecycleField = 'closed';

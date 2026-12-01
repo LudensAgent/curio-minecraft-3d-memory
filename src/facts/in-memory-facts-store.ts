@@ -9,8 +9,10 @@
  * - a fact id is durable and unique within its kind;
  * - upsert dedupes by canonical key (place identity, resource cell+label,
  *   container identity), so replaying a snapshot creates no duplicates;
- * - gone/revoked is retained state, not a delete. The default query hides it and
- *   `includeGone` reads it back;
+ * - gone/revoked is retained state, not an implicit delete. The default query
+ *   hides it and `includeGone` reads it back;
+ * - only explicit `compactGone` physically drops old gone/revoked history, so a
+ *   long-lived capture stays bounded; it never touches live facts;
  * - resource re-anchoring updates the cell index in place, without rebuilding
  *   the collection or changing the id order.
  */
@@ -27,6 +29,8 @@ import {
   DEFAULT_FACT_PAGE_LIMIT,
   MAX_FACT_PAGE_LIMIT,
   type ContainerAnchorFact,
+  type FactCompactionOptions,
+  type FactCompactionResult,
   type FactGoneEvidence,
   type FactLocation,
   type FactPage,
@@ -677,6 +681,62 @@ export class InMemoryFactStore {
     return Math.min(limit, this.maxQueryLimit);
   }
 
+  /**
+   * Physically drop old gone/revoked records down to the requested per-kind
+   * retention. Live facts are never touched. Dropping history advances the
+   * revision so the next capture writes the smaller domain.
+   */
+  compactGone(options: FactCompactionOptions = {}): FactCompactionResult {
+    const places = this.compactKind(
+      this.placesByKey, this.placeKeysById, this.placeOrder,
+      (record) => record.gone ? (record.goneAt ?? record.observedAt) : null,
+      keepCount(options.keepGonePlaces, 'keepGonePlaces'),
+    );
+    const resources = this.compactKind(
+      this.resourcesByKey, this.resourceKeysById, this.resourceOrder,
+      (record) => record.revoked ? (record.revokedAt ?? record.observedAt) : null,
+      keepCount(options.keepGoneResources, 'keepGoneResources'),
+    );
+    const containers = this.compactKind(
+      this.containersByKey, this.containerKeysById, this.containerOrder,
+      (record) => record.gone ? (record.goneAt ?? record.observedAt) : null,
+      keepCount(options.keepGoneContainers, 'keepGoneContainers'),
+    );
+    if (places + resources + containers > 0) {
+      this.revisionField += 1;
+      this.queryCache.clear();
+    }
+    return { places, resources, containers };
+  }
+
+  /** Keep the newest `keep` gone/revoked records of one kind; delete the rest. */
+  private compactKind<T>(
+    records: Map<string, T>,
+    keysById: Map<string, string>,
+    order: string[],
+    goneAt: (record: T) => number | null,
+    keep: number | undefined,
+  ): number {
+    if (keep === undefined) return 0;
+    const gone = [...keysById].flatMap(([id, key]) => {
+      const record = records.get(key);
+      const at = record === undefined ? null : goneAt(record);
+      return at === null ? [] : [{ id, at }];
+    });
+    if (gone.length <= keep) return 0;
+    const doomed = new Set(gone
+      .sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(keep)
+      .map((entry) => entry.id));
+    for (const id of doomed) {
+      const key = keysById.get(id);
+      if (key !== undefined) records.delete(key);
+      keysById.delete(id);
+    }
+    order.splice(0, order.length, ...order.filter((id) => !doomed.has(id)));
+    return doomed.size;
+  }
+
   private requirePlace(key: string): PlaceFact {
     const record = this.placesByKey.get(key);
     if (record === undefined) throw new Error('facts store place index is inconsistent');
@@ -713,6 +773,14 @@ function matchesQuery(record: SemanticFact, query: FactQuery): boolean {
   if (query.placeKinds !== undefined
     && (!('kind' in record) || !query.placeKinds.includes(record.kind))) return false;
   return true;
+}
+
+function keepCount(value: number | undefined, name: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`facts compaction ${name} must be a non-negative safe integer: ${value}`);
+  }
+  return value;
 }
 
 function placeLastObserved(place: PlaceFact): number {
