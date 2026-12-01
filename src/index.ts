@@ -104,6 +104,7 @@ export type {
   CellHistoryView,
   VoxelCellPayloadV2,
   VoxelSectionPayloadV2,
+  VoxelSectionPayloadV3,
 } from './voxel/index.js';
 
 // Traversability (land walking, jumps, steps, drops; water primitives separately)

@@ -46,7 +46,7 @@ export {
   encodeVoxelSectionPayload,
   voxelSectionPayloadId,
 } from './serialization.js';
-export type { VoxelCellPayloadV2, VoxelSectionPayloadV2 } from './serialization.js';
+export type { VoxelCellPayloadV2, VoxelSectionPayloadV2, VoxelSectionPayloadV3 } from './serialization.js';
 export { ChangeReportDeliveryError, VoxelMap } from './voxel-map.js';
 export type {
   BatchChangeReport,

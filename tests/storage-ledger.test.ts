@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
 
+import { decodeVoxelSectionPayload } from '../src/voxel/serialization.js';
 import type { Observation } from '../src/index.js';
 import type { PortalEndpointEvidence, SpatialEvent } from '../src/storage/sqlite/types.js';
 import {
@@ -373,7 +374,7 @@ describe('v4 → v5 schema migration and section payload compatibility', () => {
     expect(backups).toHaveLength(1);
   });
 
-  it('writes v2 section payloads without a duplicate blockstate and still reads v1 payloads', async () => {
+  it('writes v3 section payloads with compact evidence and still reads v1 payloads', async () => {
     const dbPath = makeDbPath();
     const save = await openSpatialSession({ databasePath: dbPath, worldId: WORLD });
     save.voxel.beginSession('s1');
@@ -389,13 +390,17 @@ describe('v4 → v5 schema migration and section payload compatibility', () => {
       bits: number;
       cells: string;
       revision: number;
-      evidence: { i: number; sc: boolean; e: string; at: number; s: string; ses: string }[];
+      evidence: { strings: string[]; columns: string };
     };
-    expect(payload.v).toBe(2);
+    expect(payload.v).toBe(3);
     expect(payload.palette).toContain('minecraft:stone');
-    expect(payload.evidence).toHaveLength(1);
-    expect(payload.evidence[0]).toMatchObject({ sc: true, e: 'seen', s: 'vision' });
-    expect('observation' in payload.evidence[0]!).toBe(false);
+    expect(payload.evidence.strings).toEqual(expect.arrayContaining(['seen', 'vision', 's1']));
+    expect(decodeVoxelSectionPayload(payload).evidence).toEqual([
+      expect.objectContaining({
+        index: 0,
+        evidence: expect.objectContaining({ stateComplete: true, evidence: 'seen', source: 'vision' }),
+      }),
+    ]);
 
     // Rewrite the same section as a v1 payload (full observation state inline),
     // then verify the worker still decodes it.

@@ -811,7 +811,7 @@ flowchart TD
 
 | 表 | 内容 |
 |---|---|
-| `spatial_sections` | 稀疏 Section 最近观测状态与证据（Palette、位打包、位图和逐格元数据，版本化二进制列） |
+| `spatial_sections` | 稀疏 Section 最近观测状态与证据（Palette、位打包、位图和压缩证据，版本化 JSON TEXT 列） |
 | `path_fragments` | 历史路径几何（Delta Encoding 折线） |
 | `spatial_nodes` / `spatial_edges` | 地点与路线连接（含连接类型、方向、移动模式） |
 | `spatial_events` | 重要空间变化（阻塞/清除/重验证） |
@@ -819,7 +819,7 @@ flowchart TD
 | `placed_blocks` / `chunk_visits` | 现有放置账本（名称/LRU 顺序/删除语义）与访问次数；旧 `at` 不是观测时间，不压缩成历史位图 |
 | `portal_traversals` | 原始穿越证据与去回程验证记录，不压缩为当前边状态 |
 
-- Section 以 `(worldId, dimension, cx, cz, sy)` 为主键，每行一个 16×16×16 Section；常用查询键、版本与摘要是 SQL 列，密集格数据是带 schema 与游戏版本的 BLOB。低频嵌套记录可用 JSON，不把整张地图塞进一个 JSON 文档；压缩在容量实测后决定，路径几何可用 Delta Encoding。
+- Section 以 `(worldId, dimension, cx, cz, sy)` 为主键，每行一个 16×16×16 Section。查询键、游戏版本与摘要有独立 SQL 列。`payload` 保持为 JSON TEXT，新写入的 v3 记录按 Section 复用证据字符串，并对定宽证据列使用 raw DEFLATE 和 Base64。v1 和两种 v2 格式仍可读取，旧行在常规保存时更新。磁盘容量按实际负载字节计算，加载 v3 快照时另行约束解码后传输的数据量。
 - SQLite 文件放本机磁盘，启用 WAL，使用预编译语句与短批量事务。SQLite 适合这类本地嵌入式存储；WAL 支持读写并行，但同一时刻仍只有一个写者，不能据此设计多个并行写库者。参见 [SQLite 适用场景](https://www.sqlite.org/whentouse.html) 与 [WAL 官方说明](https://www.sqlite.org/wal.html)。
 - 运行时 LRU Cache，`navigate_to` 期间 Pin 当前路线所需 Section；待保存状态也不能在没有可恢复副本时随缓存淘汰。缓存容量和批次大小通过实测确定。
 - 只持久化已感知的最近状态和证据；内存淘汰不等于删历史，读回的过期证据不能因加载缓存而变新。重启时通行验证重新建立，保留原始时间，不重构离线过程。

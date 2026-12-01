@@ -475,7 +475,7 @@ function bitmapBytes(): number {
   return BITMAP_BASE64_BYTES;
 }
 
-/** Conservative bytes for one persisted v2 cell (metadata only; state is in the palette). */
+/** Conservative bytes for one expanded snapshot cell (state is in the palette). */
 function compactCellBytes(cell: VoxelCellEvidenceSnapshot, cost: StringCost): number {
   let bytes = CELL_FIXED_BYTES + 5 * BYTES_PER_NUMBER; // index, observedAt, sequence, revision, validUntil
   bytes += cost(cell.evidence) + STRING_QUOTES;
@@ -496,7 +496,7 @@ function paletteBytes(palette: readonly string[], cost: StringCost): number {
   return bytes;
 }
 
-/** Conservative persisted (v2) size of a live section. */
+/** Conservative size of a live section expanded into a checkpoint snapshot. */
 function compactSectionBytes(section: Section, cost: StringCost): number {
   let bytes = SECTION_FIXED_BYTES;
   bytes += cost(section.key.dim) + STRING_QUOTES;
@@ -532,7 +532,7 @@ function compactCellEvidence(evidence: CellEvidence): VoxelCellEvidenceSnapshot 
   };
 }
 
-/** Conservative escaped-byte estimate of one persisted section payload. */
+/** Conservative checkpoint transfer estimate, independent of on-disk compression. */
 export function estimateVoxelSectionBytes(section: Section): number {
   return compactSectionBytes(section, jsonEscapedByteLength);
 }
@@ -631,12 +631,19 @@ function cellEvidenceBytes(evidence: CellEvidence, cost: StringCost, forceStaleR
 }
 
 /**
- * Conservative escaped-byte estimate of one persisted section snapshot (the form
- * the worker decodes/encodes). Used to update the committed directory's byte count
- * on save confirmation without re-serializing on the main thread.
+ * Conservative escaped-byte estimate of an expanded section snapshot.
+ * Used to bound decoded transfers and as the directory fallback when the
+ * worker has not reported an exact stored payload size.
  */
 export function estimateVoxelSectionSnapshotBytes(raw: VoxelSectionSnapshot): number {
-  const cost = jsonEscapedByteLength;
+  const stringCosts = new Map<string, number>();
+  const cost = (value: string) => {
+    const cached = stringCosts.get(value);
+    if (cached !== undefined) return cached;
+    const size = jsonEscapedByteLength(value);
+    stringCosts.set(value, size);
+    return size;
+  };
   let bytes = SECTION_FIXED_BYTES;
   bytes += cost(raw.dim) + STRING_QUOTES;
   bytes += 3 * BYTES_PER_NUMBER; // cx cz sy
@@ -652,16 +659,12 @@ export function estimateVoxelSectionSnapshotBytes(raw: VoxelSectionSnapshot): nu
 }
 
 /**
- * Conservative upper bound on the resident working-set cost of a *not-yet-loaded*
- * committed section, used only for eviction planning (phase 5D2) — never for the
- * authoritative resident accounting, which stays in `VoxelMap.installLoadedSections`.
- *
- * `committed.bytes` is the on-disk `octet_length` of the stored payload. The
- * resident billing (`estimateVoxelSectionResidentBytes`) additionally reserves,
- * per section and per cell, the fixed overheads this file uses, which the compact
- * committed form does not carry. So `committed.bytes + fixed overhead` is a safe
- * over-estimate: it may over-evict slightly, never under-plan a load that then
- * fails the exact resident-byte check.
+ * Conservative resident bound using only on-disk bytes and cell count.
+ * Each resident cell can repeat a palette entry and two interned strings
+ * (session and action ID). Billing a reconstructed state adds at most four
+ * quote bytes per property, so three times the stored bytes covers the palette
+ * and string expansion per cell. This can greatly overestimate dense sections.
+ * Working-set loads use the measured cost of the decoded snapshot.
  */
 export function estimateVoxelSectionResidentBytesFromCommitted(committed: {
   bytes: number;
@@ -670,7 +673,7 @@ export function estimateVoxelSectionResidentBytesFromCommitted(committed: {
   return (
     committed.bytes +
     RESIDENT_COMMITTED_SECTION_OVERHEAD +
-    committed.observedCells * RESIDENT_COMMITTED_CELL_OVERHEAD
+    committed.observedCells * (RESIDENT_COMMITTED_CELL_OVERHEAD + 3 * committed.bytes)
   );
 }
 
@@ -681,14 +684,18 @@ export function estimateVoxelSectionResidentBytesFromCommitted(committed: {
  */
 const RESIDENT_COMMITTED_SECTION_OVERHEAD =
   SECTION_FIXED_BYTES + 2 * BYTES_PER_NUMBER + BITMAP_BASE64_BYTES;
-/** Fixed per-cell delta the resident billing adds over the committed payload (a generous upper bound). */
+/** Fixed per-cell resident allowance, including the bounded evidence strings. */
 const RESIDENT_COMMITTED_CELL_OVERHEAD =
   CELL_FIXED_BYTES +
   OBSERVATION_FIXED_BYTES +
-  5 * BYTES_PER_NUMBER +
+  10 * BYTES_PER_NUMBER +
   SCOPE_BYTES +
-  2 * STRING_QUOTES +
+  7 * STRING_QUOTES +
+  5 + // stateComplete
+  3 + // property braces and evidence separator
   WORST_CASE_STALE_REASON.length +
+  'confirmed_effect'.length +
+  'local_rescan'.length +
   'STALE'.length;
 
 /**
