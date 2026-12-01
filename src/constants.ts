@@ -19,8 +19,9 @@ export const AIR_PALETTE_INDEX = 0;
  * - v1 (previous): per-cell evidence embedded a full blockstate, no history bitmaps.
  * - v2: palette + packed cells + history/risk bitmaps + compact per-cell metadata;
  *   the blockstate is reconstructed from the palette on restore.
+ * - v3: string-interned evidence columns compressed with raw DEFLATE.
  */
-export const VOXEL_SECTION_PAYLOAD_VERSION = 2;
+export const VOXEL_SECTION_PAYLOAD_VERSION = 3;
 
 /**
  * Version of the in-memory checkpoint snapshot emitted by `VoxelMap`. v1 snapshots

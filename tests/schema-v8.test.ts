@@ -131,7 +131,7 @@ afterEach(async () => {
 describe('voxel payload game version', () => {
   it('records unknown, never the library target version, when none is supplied', () => {
     const payload = encodeVoxelSectionPayload(sectionSnapshot());
-    expect(payload.v).toBe(2);
+    expect(payload.v).toBe(3);
     expect(payload.gv).toBe(UNKNOWN_GAME_VERSION);
     expect(payload.gv).not.toBe('1.20.1');
     expect(readVoxelSectionGameVersion(payload)).toBe(UNKNOWN_GAME_VERSION);
@@ -145,18 +145,37 @@ describe('voxel payload game version', () => {
 
   it('decodes legacy v2 and v1 payloads and reports "never recorded" as null', () => {
     const section = sectionSnapshot();
-    const v2 = JSON.parse(JSON.stringify(encodeVoxelSectionPayload(section, '1.20.1'))) as Record<string, unknown>;
-    delete v2.gv;
-    expect(readVoxelSectionGameVersion(v2)).toBeNull();
-    expect(decodeVoxelSectionPayload(v2).evidence[0]!.index).toBe(section.evidence[0]!.index);
-
-    const v1 = {
-      ...v2,
-      v: 1,
-      evidence: section.evidence.map((cell) => ({ i: cell.index, e: cell.evidence })),
+    const { gv, explored, stale, traversed, risk, modified, ...header } =
+      encodeVoxelSectionPayload(section, '1.20.1');
+    const v2 = {
+      ...header,
+      v: 2,
+      explored,
+      stale,
+      traversed,
+      risk,
+      modified,
+      evidence: [{
+        i: 0, sc: true, e: 'seen', at: 1000, s: 'vision',
+        ses: 's1', seq: 1, r: 1, f: 'FRESH', vu: 61_000,
+      }],
     };
-    expect(readVoxelSectionGameVersion(v1)).toBeNull();
-    expect(decodeVoxelSectionPayload(v1).evidence[0]!.index).toBe(section.evidence[0]!.index);
+    expect(readVoxelSectionGameVersion(v2)).toBeNull();
+    expect(readVoxelSectionGameVersion({ ...v2, gv })).toBe('1.20.1');
+    expect(decodeVoxelSectionPayload(v2)).toEqual(section);
+
+    const inlineObservation = {
+      i: 0,
+      e: { observation: obs(), revision: 1, freshness: 'FRESH', validUntil: 61_000 },
+    };
+    for (const v of [1, 2]) {
+      const legacy = { ...header, v, evidence: [inlineObservation] };
+      expect(readVoxelSectionGameVersion(legacy)).toBeNull();
+      expect(decodeVoxelSectionPayload(legacy).evidence).toEqual(section.evidence);
+    }
+
+    const compactV1 = { ...header, v: 1, evidence: [{ i: 0, e: section.evidence[0]!.evidence }] };
+    expect(decodeVoxelSectionPayload(compactV1).evidence).toEqual(section.evidence);
   });
 });
 

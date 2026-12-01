@@ -121,6 +121,30 @@ describe('estimateVoxelSectionResidentBytesFromCommitted', () => {
     expect(estimateVoxelSectionResidentBytesFromCommitted({ bytes: committed.bytes, observedCells: committed.observedCells })).toBeGreaterThanOrEqual(actual);
     await session.close();
   });
+
+  it('bounds expanded v3 snapshots when opening eagerly or loading from a manual directory', async () => {
+    const dbPath = makeDbPath();
+    const saved = await openSpatialSession({ databasePath: dbPath, worldId: WORLD, voxelLoading: 'manual' });
+    const sessionId = 'long-session:'.repeat(128);
+    saved.voxel.beginSession(sessionId);
+    for (let i = 0; i < 128; i++) {
+      saved.voxel.observe(voxelObs({ sessionId, pos: { x: i % 16, y: 64, z: Math.floor(i / 16) }, sequence: i + 1 }));
+    }
+    await saved.checkpoint();
+    const committed = saved.sectionResidency(keyAt(0)).committed!;
+    const residentBytes = saved.voxel.residentSize().bytes;
+    await saved.close();
+    const snapshotLimits = { maxBytes: 32 * 1024 };
+    expect(committed.bytes).toBeLessThan(snapshotLimits.maxBytes);
+    expect(estimateVoxelSectionResidentBytesFromCommitted(committed)).toBeGreaterThanOrEqual(residentBytes);
+
+    await expect(openSpatialSession({ databasePath: dbPath, worldId: WORLD, snapshotLimits }).then((session) => session.close()))
+      .rejects.toMatchObject({ kind: 'capacity' });
+    const manual = await openSpatialSession({ databasePath: dbPath, worldId: WORLD, voxelLoading: 'manual', snapshotLimits });
+    await expect(manual.loadSections([keyAt(0)])).rejects.toMatchObject({ kind: 'capacity' });
+    expect(manual.voxel.residentSize().sections).toBe(0);
+    await manual.close();
+  });
 });
 
 // ==============================================================================

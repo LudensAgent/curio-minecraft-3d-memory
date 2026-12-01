@@ -12,6 +12,7 @@
 import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
+import { VOXEL_SECTION_PAYLOAD_VERSION } from '../../constants.js';
 import { VOXEL_FRAME_BYTES } from './types.js';
 import type { ActionRecord } from '../../navigation/types.js';
 import { JournalConflictError, canonicalizeJournalRecord } from './journal.js';
@@ -25,7 +26,11 @@ import type {
   WorkerRequest,
   WorkerResponse,
 } from './types.js';
-import type { VoxelCheckpointSnapshot, VoxelSectionSnapshot } from '../../voxel/snapshot.js';
+import {
+  estimateVoxelSectionSnapshotBytes,
+  type VoxelCheckpointSnapshot,
+  type VoxelSectionSnapshot,
+} from '../../voxel/snapshot.js';
 import type { SectionKey } from '../../voxel/section.js';
 import type { VoxelDirectorySummary } from '../../voxel/residency.js';
 import { blockToSection, cellIndex } from '../../voxel/coordinates.js';
@@ -1258,12 +1263,9 @@ function stringifyRecord(record: unknown): string {
 /**
  * Encode a voxel section into its versioned JSON payload.
  *
- * v2 removes the duplicated full block state from every cell's observation: the
- * palette already stores the canonical state string and the packed `cells` point
- * at it, so the evidence carries only the remaining observation fields. This
- * keeps the persisted evidence independent of a later block-state serialization
- * change and avoids storing the same state twice. The section key stays in the
- * payload for self-containment and backward compatibility.
+ * v3 stores the section key, palette, packed cells and history bitmaps in JSON.
+ * The evidence columns are compressed separately and reference the palette for
+ * block state.
  *
  * `gameVersion` is an explicit value handed in by the caller; when absent the
  * payload records `'unknown'`, never a guessed current version.
@@ -2631,12 +2633,18 @@ function loadLegacyStoreSummary(
 /**
  * Decode one voxel section payload through the shared versioned decoder.
  *
- * v1 payloads (full state inline) and v2 payloads (palette-referenced state,
- * history bitmaps) both decode to the same `VoxelSectionSnapshot`. The worker
- * must not maintain a second, divergent decoder.
+ * The caller checks stored bytes before reading. For v3, charge any additional
+ * expanded bytes against the remaining budget before retaining the snapshot.
  */
-function decodeVoxelSection(payload: string): VoxelSectionSnapshot {
-  return decodeVoxelSectionPayload(JSON.parse(payload));
+function decodeVoxelSection(payload: string, budget?: { remaining: number }): VoxelSectionSnapshot {
+  const parsed = JSON.parse(payload) as { v?: unknown } | null;
+  const section = decodeVoxelSectionPayload(parsed);
+  if (budget !== undefined && parsed?.v === VOXEL_SECTION_PAYLOAD_VERSION) {
+    const expansion = estimateVoxelSectionSnapshotBytes(section) - Buffer.byteLength(payload, 'utf8');
+    budget.remaining -= Math.max(0, expansion);
+    if (budget.remaining < 0) throw new Error('decoded voxel snapshot exceeds maxBytes');
+  }
+  return section;
 }
 
 function loadVoxel(
@@ -2686,13 +2694,14 @@ function loadVoxel(
     payload: string;
   }[];
   const decoded: VoxelSectionSnapshot[] = [];
+  const expandedBudget = { remaining: byteBudget - bytes };
   let observedCells = 0;
   let paletteEntries = 0;
   for (const row of rows) {
     // The explicit columns are the indexed identity; they must agree with the id
     // JSON on every read, not only in manual directory loading.
     sectionIdentity(row);
-    const section = decodeVoxelSection(row.payload);
+    const section = decodeVoxelSection(row.payload, expandedBudget);
     if (
       section.dim !== row.dimension ||
       section.cx !== row.cx ||
@@ -3229,6 +3238,7 @@ function handleLoadSections(msg: WorkerRequest & { type: 'load_sections' }): voi
     if (totalBytes > limits.maxBytes) {
       throw new Error(`snapshot exceeds maxBytes (${totalBytes})`);
     }
+    const expandedBudget = { remaining: limits.maxBytes - totalBytes };
     const sections = existing.map((entry) => {
       const row = loadStmt.get(worldId, entry.id) as {
         id: string;
@@ -3239,7 +3249,7 @@ function handleLoadSections(msg: WorkerRequest & { type: 'load_sections' }): voi
         payload: string;
       };
       sectionIdentity(row);
-      const section = decodeVoxelSection(row.payload);
+      const section = decodeVoxelSection(row.payload, expandedBudget);
       if (
         section.dim !== row.dimension ||
         section.cx !== row.cx ||
