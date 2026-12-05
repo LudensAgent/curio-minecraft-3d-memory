@@ -319,7 +319,7 @@ describe('SQLite facts persistence', () => {
     await session.close();
 
     const db = new Database(dbPath, { readonly: true });
-    expect(schemaMeta(db, 'schema_version')).toBe('10');
+    expect(schemaMeta(db, 'schema_version')).toBe('11');
     expect(schemaMeta(db, 'fact_migration_version')).toBe(String(FACT_MIGRATION_VERSION));
     expect(schemaMeta(db, 'fact_migration_target')).toBe(FACT_MIGRATION_TARGET);
     expect(
@@ -538,7 +538,7 @@ describe('SQLite facts persistence', () => {
     await reopened.close();
 
     const db = new Database(dbPath, { readonly: true });
-    expect(schemaMeta(db, 'schema_version')).toBe('10');
+    expect(schemaMeta(db, 'schema_version')).toBe('11');
     const tables = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
       .all() as { name: string }[];

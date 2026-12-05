@@ -189,7 +189,7 @@ describe('schema v8 game version records', () => {
     await session.close();
 
     const db = new Database(dbPath, { readonly: true });
-    expect(schemaVersion(db)).toBe('10');
+    expect(schemaVersion(db)).toBe('11');
     const sectionRows = db
       .prepare('SELECT payload, game_version FROM spatial_sections WHERE world_id = ?')
       .all(WORLD) as { payload: string; game_version: string }[];
@@ -390,7 +390,7 @@ describe('schema v8 game version records', () => {
     await reopened.close();
 
     const db = new Database(dbPath, { readonly: true });
-    expect(schemaVersion(db)).toBe('10');
+    expect(schemaVersion(db)).toBe('11');
     const sectionRow = db.prepare('SELECT payload, game_version FROM spatial_sections').get() as {
       payload: string;
       game_version: string;

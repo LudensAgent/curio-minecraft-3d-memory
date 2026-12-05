@@ -14,6 +14,8 @@ import { Worker } from 'node:worker_threads';
 import { isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { VoxelMap } from '../../voxel/voxel-map.js';
+import { CorridorLattice } from '../../navigation/corridor-lattice.js';
+import type { CorridorCellRecord, CorridorLatticeDirtyBatch } from '../../navigation/corridor-lattice.js';
 import { sectionKeyString } from '../../voxel/section.js';
 import type { SectionKey } from '../../voxel/section.js';
 import { resolveResidencyLimits } from '../../voxel/residency.js';
@@ -105,6 +107,8 @@ interface PendingRequest {
   completeLegacyFactsMigration?: boolean;
   /** The captured journal batch, for the ACK-time pending clear. */
   journalCapture?: JournalCapture;
+  /** The captured corridor lattice delta, confirmed exactly on ACK. */
+  corridorCapture?: CorridorLatticeDirtyBatch;
   /**
    * The ledger delta captured by this checkpoint. Its presence means this
    * checkpoint wrote ledger rows; its tokens make the ACK clear exactly what the
@@ -156,6 +160,7 @@ export async function openSpatialSession(options: OpenSpatialSessionOptions): Pr
 
 class SpatialSessionImpl implements SpatialSession {
   readonly voxel: VoxelMap;
+  readonly corridor: CorridorLattice;
   readonly ledger: LedgerStore;
   readonly facts: FactStore;
   private legacyFactsMigrationVersionField = 0;
@@ -316,6 +321,10 @@ class SpatialSessionImpl implements SpatialSession {
       manualResidency: this.voxelLoadingField === 'manual',
       residencyLimits: options.residencyLimits,
     });
+    this.corridor = new CorridorLattice(options.corridorOptions);
+    // Derived edge invalidation follows accepted voxel changes in the same
+    // control step; it never performs its own world reads.
+    this.corridor.attachVoxelMap(this.voxel);
   }
 
   async initialize(): Promise<void> {
@@ -342,6 +351,7 @@ class SpatialSessionImpl implements SpatialSession {
       legacyFactsMigrationVersion: number;
       legacyStore: LegacyStoreSummary;
       gameVersion: string | null;
+      corridorCells: CorridorCellRecord[];
     };
     try {
       result = await this.requestOpen();
@@ -362,6 +372,7 @@ class SpatialSessionImpl implements SpatialSession {
       if (result.factsSnapshot !== null) {
         this.facts.installSnapshot(result.factsSnapshot);
       }
+      this.corridor.restoreSnapshot({ cells: result.corridorCells });
     } catch (err) {
       this.lifecycleField = 'closed';
       await this.terminateWorker();
@@ -568,6 +579,12 @@ class SpatialSessionImpl implements SpatialSession {
       }
     }
 
+    // Corridor lattice: a disposable derived index. Capture exactly the dirty
+    // keys now; a bucket changed after this line keeps its newer revision.
+    const corridorCapture = this.corridor.hasPendingChanges() ? this.corridor.dirtyBatch() : undefined;
+    const corridorMode = corridorCapture === undefined ? 'none' : 'delta';
+    const corridorRevision = corridorCapture?.capturedRevision ?? this.corridor.revision;
+
     if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
       throw new PersistenceError('timeout', 'checkpoint deadline expired before the worker commit');
     }
@@ -587,6 +604,7 @@ class SpatialSessionImpl implements SpatialSession {
         voxelKeys,
         journalCapture,
         ledgerCapture,
+        corridorCapture,
         factsRevision,
         factsCaptured,
         completeLegacyFactsMigration: options.completeLegacyFactsMigration === true,
@@ -614,6 +632,12 @@ class SpatialSessionImpl implements SpatialSession {
         factsRevision,
         ...(factsSnapshot === undefined ? {} : { factsSnapshot }),
         gameVersion: this.gameVersionField,
+        corridorMode,
+        corridorRevision,
+        ...(corridorCapture === undefined ? {} : { corridorBatch: {
+          upserts: [...corridorCapture.upserts],
+          deletes: [...corridorCapture.deletes],
+        } }),
       } satisfies WorkerRequest);
     });
     this.inFlight = { checkpointId, promise, voxelKeys };
@@ -851,6 +875,22 @@ class SpatialSessionImpl implements SpatialSession {
   /** Release the session-wide operation gate. */
   releaseWorkingSetOperation(): void {
     this.workingSetLock = false;
+  }
+
+  /**
+   * Clear the disposable corridor lattice and delete its committed rows. Voxel
+   * sections, facts, the journal and the ledger are untouched.
+   */
+  async clearCorridorLattice(): Promise<void> {
+    if (this.lifecycleField === 'closing') {
+      throw new PersistenceError('closing', 'session is closing; corridor clear is not accepted');
+    }
+    if (this.lifecycleField === 'closed') {
+      throw new PersistenceError('closed', 'session is closed; corridor clear is not accepted');
+    }
+    if (this.busy) throw new PersistenceError('busy', 'a persistence request is already in flight');
+    this.corridor.clear();
+    if (this.corridor.hasPendingChanges()) await this.checkpoint();
   }
 
   getPersistenceState(): SpatialPersistenceState {
@@ -1163,6 +1203,7 @@ class SpatialSessionImpl implements SpatialSession {
     return (
       this.voxel.saveRevision !== this.confirmedVoxelRevision ||
       this.voxel.hasPendingChanges() ||
+      this.corridor.hasPendingChanges() ||
       this.journalQueue.revision !== this.confirmedJournalRevision ||
       this.ledger.revision !== this.confirmedLedgerRevision ||
       this.facts.hasPendingChanges()
@@ -1186,6 +1227,7 @@ class SpatialSessionImpl implements SpatialSession {
     legacyFactsMigrationVersion: number;
     legacyStore: LegacyStoreSummary;
     gameVersion: string | null;
+    corridorCells: CorridorCellRecord[];
   }> {
     const requestId = this.nextRequestId++;
     return new Promise((resolve, reject) => {
@@ -1272,6 +1314,7 @@ class SpatialSessionImpl implements SpatialSession {
         legacyFactsMigrationVersion: openMsg.legacyFactsMigrationVersion,
         legacyStore: openMsg.legacyStore,
         gameVersion: openMsg.gameVersion,
+        corridorCells: openMsg.corridorCells,
       });
     } else if (entry.kind === 'load') {
       const loadMsg = msg as WorkerResponse & { type: 'load_ok' };
@@ -1323,6 +1366,11 @@ class SpatialSessionImpl implements SpatialSession {
       }
       this.voxel.setCommittedMaxSeq(okMsg.voxelMaxSeq);
       this.voxelBaselineEstablished = true;
+      if (entry.corridorCapture !== undefined) {
+        // Confirm exactly the captured revision; keys re-dirtied after capture
+        // keep their newer revision and are sent by the next checkpoint.
+        this.corridor.confirmCapturedRevision(entry.corridorCapture.capturedRevision);
+      }
       // A split batch may confirm an older revision after a newer one; the
       // confirmed marker only advances, while per-key pending state decides dirty.
       this.confirmedVoxelRevision = Math.max(this.confirmedVoxelRevision, entry.voxelRevision!);
