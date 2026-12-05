@@ -572,3 +572,74 @@ describe('corridor lattice SQLite persistence', () => {
     }
   });
 });
+
+describe('corridor lattice bidirectional stairs, slow excavation maxGapMs, and shaft bottom endpoints', () => {
+  it('records reverse edges for |Δy| <= 1 when bidirectional is true, but never for drops |Δy| >= 2', () => {
+    const lattice = createCorridorLattice();
+    const stairSteps = [
+      { x: 0, y: 70, z: 0 },
+      { x: 1, y: 69, z: 0 },
+      { x: 2, y: 68, z: 0 },
+      { x: 3, y: 67, z: 0 },
+      { x: 4, y: 66, z: 0 },
+    ];
+    stairSteps.forEach((pos, idx) => {
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: pos,
+        observedAt: 1_000 + idx * 12_000, // 12s per step (slow mining)
+        operationId: 'excavate-stairs-down',
+        bidirectional: idx > 0,
+        maxGapMs: 30_000,
+      });
+    });
+
+    // Walking straight back UP the excavated stairs resolves cleanly immediately.
+    const upwardPlan = lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 4, y: 66, z: 0 },
+      to: { x: 0, y: 70, z: 0 },
+    });
+    expect(upwardPlan).not.toBeNull();
+    expect(upwardPlan?.waypoints[0]).toEqual({ x: 4, y: 66, z: 0 });
+    expect(upwardPlan?.waypoints.at(-1)).toEqual({ x: 0, y: 70, z: 0 });
+
+    // A 2-block drop STILL refuses to fabricate a reverse upward edge even with bidirectional=true.
+    const dropLattice = createCorridorLattice();
+    const top = { x: 0, y: 64, z: 0 };
+    const low = { x: 2, y: 62, z: 0 };
+    dropLattice.recordMeasuredTransition({ dim: DIM, position: top, observedAt: 1_000, operationId: 'drop' });
+    dropLattice.recordMeasuredTransition({
+      dim: DIM,
+      position: low,
+      observedAt: 1_200,
+      operationId: 'drop',
+      bidirectional: true,
+    });
+    expect(hasEdge(dropLattice, top, low)).toBe(true);
+    expect(hasEdge(dropLattice, low, top)).toBe(false);
+  });
+
+  it('reports both entry (top) and bottom coordinates in queryCorridorEntries for diagonal staircases', () => {
+    const lattice = createCorridorLattice();
+    for (let step = 0; step <= 14; step += 1) {
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: { x: 10, y: 80 - step, z: -step },
+        observedAt: 1_000 + step * 500,
+        operationId: 'diag-stair',
+        bidirectional: true,
+      });
+    }
+    const entries = lattice.queryCorridorEntries({
+      dim: DIM,
+      reference: { x: 10, y: 80, z: 0 },
+      minVerticalSpan: 10,
+      limit: 5,
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.entry.y).toBe(80);
+    expect(entries[0]?.bottom.y).toBe(66);
+    expect(entries[0]?.bottom.z).toBe(-14);
+  });
+});
