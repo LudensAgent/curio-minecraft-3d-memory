@@ -158,6 +158,17 @@ export interface CorridorMeasuredTransitionInput {
   readonly observedAt: number;
   readonly operationId?: string;
   readonly isDoorway?: boolean;
+  /**
+   * When true and the measured vertical step is reversible (`|Δy| <= 1`),
+   * also record the reverse directed edge (`curr -> prev`). Drops (`|Δy| > 1`)
+   * never receive a reverse upward edge even when this flag is set.
+   */
+  readonly bidirectional?: boolean;
+  /**
+   * Optional continuity time-gap override (ms) for slow step-by-step movement
+   * such as excavation. Defaults to `CORRIDOR_CONTINUITY_MAX_GAP_MS`.
+   */
+  readonly maxGapMs?: number;
 }
 
 export interface CorridorMeasuredTransitionResult {
@@ -189,6 +200,8 @@ export interface CorridorBlockedRequest {
 
 export interface CorridorEntryFact {
   readonly entry: Vec3Like;
+  /** Lowest-Y measured anchor in the same connected vertical corridor component. */
+  readonly bottom: Vec3Like;
   readonly distance: number;
   readonly minY: number;
   readonly maxY: number;
@@ -427,15 +440,20 @@ export class CorridorLattice {
     assertIntegerPosition(input.position, 'position');
     assertFiniteNumber(input.observedAt, 'observedAt');
     if (input.operationId !== undefined) assertNonEmptyString(input.operationId, 'operationId');
+    if (input.maxGapMs !== undefined) {
+      assertFiniteNumber(input.maxGapMs, 'maxGapMs');
+      if (input.maxGapMs < 0) throw new Error(`maxGapMs must be non-negative: ${String(input.maxGapMs)}`);
+    }
 
     const dim = input.dim;
     const position = clonePoint(input.position);
     const key = bucketKeyForPosition(dim, position);
     const previous = this.lastGrounded.get(dim);
+    const maxGapMs = input.maxGapMs ?? CORRIDOR_CONTINUITY_MAX_GAP_MS;
 
     const continuityRejected =
       previous !== undefined
-      && (input.observedAt - previous.at > CORRIDOR_CONTINUITY_MAX_GAP_MS
+      && (input.observedAt - previous.at > maxGapMs
         || input.observedAt < previous.at
         || Math.abs(position.x - previous.position.x) > 2
         || Math.abs(position.z - previous.position.z) > 2
@@ -469,6 +487,12 @@ export class CorridorLattice {
     let edgeAdded = false;
     if (previous !== undefined && !continuityRejected && previous.bucketKey !== key) {
       edgeAdded = this.addDirectedEdge(dim, previous.bucketKey, cell);
+      if (input.bidirectional === true && Math.abs(position.y - previous.position.y) <= 1) {
+        const previousCell = this.cellByKey(previous.bucketKey);
+        if (previousCell !== undefined && this.addDirectedEdge(dim, cell.key, previousCell)) {
+          edgeAdded = true;
+        }
+      }
     }
 
     this.pruneOperationCounts();
@@ -709,6 +733,7 @@ export class CorridorLattice {
       let maxY = Number.NEGATIVE_INFINITY;
       let hits = 0;
       let entry: CorridorCell | null = null;
+      let bottom: CorridorCell | null = null;
       for (const member of component) {
         if (member.anchor.y < minY) minY = member.anchor.y;
         if (member.anchor.y > maxY) maxY = member.anchor.y;
@@ -721,10 +746,19 @@ export class CorridorLattice {
         ) {
           entry = member;
         }
+        if (
+          bottom === null
+          || member.anchor.y < bottom.anchor.y
+          || (member.anchor.y === bottom.anchor.y
+            && horizontalDistance(reference, member.anchor) < horizontalDistance(reference, bottom.anchor))
+        ) {
+          bottom = member;
+        }
       }
-      if (entry === null || maxY - minY + 1 < minVerticalSpan) continue;
+      if (entry === null || bottom === null || maxY - minY + 1 < minVerticalSpan) continue;
       facts.push({
         entry: clonePoint(entry.anchor),
+        bottom: clonePoint(bottom.anchor),
         distance: horizontalDistance(reference, entry.anchor),
         minY,
         maxY,
