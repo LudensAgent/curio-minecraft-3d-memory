@@ -75,6 +75,14 @@ export type {
   VoxelSaveMode,
 } from './types.js';
 export { openSpatialSession } from './spatial.js';
+export { CorridorLattice, createCorridorLattice } from '../../navigation/corridor-lattice.js';
+export type {
+  CorridorCellKey,
+  CorridorCellRecord,
+  CorridorLatticeDirtyBatch,
+  CorridorLatticeOptions,
+  CorridorLatticeSnapshot,
+} from '../../navigation/corridor-lattice.js';
 export { WorkingSetManager, resolveWorkingSetLimits } from './working-set.js';
 export type {
   CapacityGap,

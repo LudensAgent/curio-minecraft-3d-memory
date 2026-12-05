@@ -239,8 +239,43 @@ export type {
   WorldAdapter,
 } from './adapter/index.js';
 
-// Navigation — current voxel land search + shared delegation contracts
-export { DEFAULT_LAND_SEARCH_MAX_EDGES, DEFAULT_LAND_SEARCH_MAX_NODES, searchLandRoute, searchLandRouteAsync } from './navigation/index.js';
+// Navigation — current voxel land search, measured corridor lattice, delegation contracts
+export {
+  CORRIDOR_BUCKET_SIZE,
+  CORRIDOR_CONTINUITY_MAX_GAP_MS,
+  CORRIDOR_EDGE_COOLDOWN_MS,
+  CORRIDOR_FLAG_DOORWAY,
+  CORRIDOR_HITS_SATURATION,
+  CORRIDOR_HIT_THROTTLE_MS,
+  CorridorLattice,
+  createCorridorLattice,
+  DEFAULT_CORRIDOR_MAX_HOPS,
+  DEFAULT_CORRIDOR_MAX_NODES,
+  DEFAULT_CORRIDOR_MAX_SPACING_METERS,
+  DEFAULT_LAND_SEARCH_MAX_EDGES,
+  DEFAULT_LAND_SEARCH_MAX_NODES,
+  MAX_CORRIDOR_CELLS_PER_DIM,
+  corridorBucketCoords,
+  corridorBucketKey,
+  searchLandRoute,
+  searchLandRouteAsync,
+} from './navigation/index.js';
+export type {
+  CorridorBlockedRequest,
+  CorridorCellKey,
+  CorridorCellRecord,
+  CorridorEntriesRequest,
+  CorridorEntryFact,
+  CorridorLatticeDirtyBatch,
+  CorridorLatticeOptions,
+  CorridorLatticeSnapshot,
+  CorridorMeasuredTransitionInput,
+  CorridorMeasuredTransitionResult,
+  CorridorNearestRequest,
+  CorridorProximityFact,
+  CorridorRelayPlan,
+  CorridorRelayRequest,
+} from './navigation/index.js';
 export type {
   ActionRecord,
   ArrivalSpec,

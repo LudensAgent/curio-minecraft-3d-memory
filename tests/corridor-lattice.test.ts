@@ -1,0 +1,574 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import Database from 'better-sqlite3';
+
+import {
+  CORRIDOR_FLAG_DOORWAY,
+  CorridorLattice,
+  VoxelMap,
+  corridorBucketKey,
+  createCorridorLattice,
+} from '../src/index.js';
+import type { BlockState, Observation } from '../src/index.js';
+import { openSpatialSession } from '../dist/storage/sqlite/index.js';
+
+const WORLD = 'world';
+const DIM = 'overworld';
+
+const AIR: BlockState = { name: 'minecraft:air', properties: {} };
+const STONE: BlockState = { name: 'minecraft:stone', properties: {} };
+const DOOR: BlockState = { name: 'minecraft:oak_door', properties: { open: 'true' } };
+
+const tempDirs: string[] = [];
+
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  }
+});
+
+function makeDbPath(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'corridor-lattice-'));
+  tempDirs.push(dir);
+  return join(dir, 'spatial.sqlite');
+}
+
+function bucketKey(x: number, y: number, z: number): string {
+  return corridorBucketKey(DIM, Math.floor(x / 2), Math.floor(y / 2), Math.floor(z / 2));
+}
+
+function directionTo(from: { x: number; y: number; z: number }, to: { x: number; y: number; z: number }): number {
+  const dx = Math.floor(to.x / 2) - Math.floor(from.x / 2);
+  const dy = Math.floor(to.y / 2) - Math.floor(from.y / 2);
+  const dz = Math.floor(to.z / 2) - Math.floor(from.z / 2);
+  const slot = (dx + 1) * 9 + (dy + 1) * 3 + (dz + 1);
+  return slot < 13 ? slot : slot - 1;
+}
+
+function hasEdge(
+  lattice: CorridorLattice,
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number },
+): boolean {
+  const cell = lattice.cell(DIM, Math.floor(from.x / 2), Math.floor(from.y / 2), Math.floor(from.z / 2));
+  if (cell === null) return false;
+  return (cell.outMask & (1 << directionTo(from, to))) !== 0;
+}
+
+let observationSequence = 1;
+
+/** Structural seam so the same helper can drive src and built VoxelMap instances. */
+interface ObservingMap {
+  observe(observation: Observation): unknown;
+}
+
+function observe(map: ObservingMap, state: BlockState, pos: { x: number; y: number; z: number }, observedAt: number): void {
+  const observation: Observation = {
+    worldId: WORLD,
+    dim: DIM,
+    sessionId: 's1',
+    observedAt,
+    sequence: observationSequence++,
+    source: 'vision',
+    evidence: 'seen',
+    stateComplete: true,
+    state,
+    pos: { ...pos },
+  };
+  map.observe(observation);
+}
+
+function seedAir(map: ObservingMap, pos: { x: number; y: number; z: number }, observedAt: number): void {
+  observe(map, AIR, pos, observedAt);
+  observe(map, AIR, { x: pos.x, y: pos.y + 1, z: pos.z }, observedAt);
+}
+
+describe('corridor lattice coordinates and directed adjacency', () => {
+  it('uses floor division for negative coordinates and records only the walked direction', () => {
+    const lattice = createCorridorLattice();
+    const from = { x: -1, y: 64, z: -1 };
+    const to = { x: -3, y: 64, z: -1 };
+
+    expect(lattice.recordMeasuredTransition({ dim: DIM, position: from, observedAt: 1_000, operationId: 'walk' })).toEqual({
+      updated: true,
+      edgeAdded: false,
+    });
+    expect(lattice.recordMeasuredTransition({ dim: DIM, position: to, observedAt: 1_200, operationId: 'walk' })).toEqual({
+      updated: true,
+      edgeAdded: true,
+    });
+
+    // Buckets: x -1 -> -1, x -3 -> -2; the recorded delta is (-1, 0, 0).
+    expect(hasEdge(lattice, from, to)).toBe(true);
+    expect(hasEdge(lattice, to, from)).toBe(false);
+    expect(lattice.cell(DIM, -1, 32, -1)?.anchor).toEqual(from);
+  });
+
+  it('allows a measured 3-block drop but never fabricates the reverse upward edge', () => {
+    const lattice = new CorridorLattice();
+    const high = { x: 0, y: 5, z: 0 };
+    const low = { x: 0, y: 2, z: 0 };
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: high, observedAt: 1_000 });
+    const result = lattice.recordMeasuredTransition({ dim: DIM, position: low, observedAt: 1_200 });
+
+    expect(result.edgeAdded).toBe(true);
+    expect(hasEdge(lattice, high, low)).toBe(true);
+    expect(hasEdge(lattice, low, high)).toBe(false);
+  });
+
+  it('never connects parallel corridors that were walked separately', () => {
+    const lattice = new CorridorLattice();
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 1_000, operationId: 'west' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 2, y: 64, z: 0 }, observedAt: 1_100, operationId: 'west' });
+    // Re-establish continuity far away rather than crossing the wall.
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 2 }, observedAt: 10_000, operationId: 'east' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 2, y: 64, z: 2 }, observedAt: 10_100, operationId: 'east' });
+
+    expect(lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 0, y: 64, z: 2 },
+    })).toBeNull();
+  });
+
+  it('rejects teleports, long gaps, cross-dimension steps and impossible vertical jumps', () => {
+    const cases: { name: string; first: { x: number; y: number; z: number }; second: { x: number; y: number; z: number }; at: number; dim?: string }[] = [
+      { name: 'teleport', first: { x: 0, y: 64, z: 0 }, second: { x: 20, y: 64, z: 0 }, at: 1_100 },
+      { name: 'long gap', first: { x: 0, y: 64, z: 0 }, second: { x: 2, y: 64, z: 0 }, at: 5_100 },
+      { name: 'vertical jump', first: { x: 0, y: 64, z: 0 }, second: { x: 0, y: 67, z: 0 }, at: 1_100 },
+      { name: 'deep drop', first: { x: 0, y: 64, z: 0 }, second: { x: 0, y: 59, z: 0 }, at: 1_100 },
+    ];
+    for (const testCase of cases) {
+      const lattice = new CorridorLattice();
+      lattice.recordMeasuredTransition({ dim: DIM, position: testCase.first, observedAt: 1_000 });
+      lattice.recordMeasuredTransition({ dim: DIM, position: testCase.second, observedAt: testCase.at });
+      expect(hasEdge(lattice, testCase.first, testCase.second), testCase.name).toBe(false);
+    }
+
+    const lattice = new CorridorLattice();
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 1_000 });
+    lattice.recordMeasuredTransition({ dim: 'the_nether', position: { x: 2, y: 64, z: 0 }, observedAt: 1_100 });
+    expect(hasEdge(lattice, { x: 0, y: 64, z: 0 }, { x: 2, y: 64, z: 0 })).toBe(false);
+    const nether = lattice.cell('the_nether', 1, 32, 0);
+    expect(nether).not.toBeNull();
+    expect(nether?.outMask).toBe(0);
+  });
+});
+
+describe('corridor lattice hit accounting and Hot-Protected LRU', () => {
+  it('deduplicates per operationId and throttles un-attributed hits to 10s', () => {
+    const lattice = new CorridorLattice();
+    for (let i = 0; i < 5; i += 1) {
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: { x: 0, y: 64, z: 0 },
+        observedAt: 1_000 + i * 100,
+        operationId: 'same-operation',
+      });
+    }
+    expect(lattice.cell(DIM, 0, 32, 0)?.hits).toBe(1);
+
+    lattice.recordMeasuredTransition({
+      dim: DIM,
+      position: { x: 0, y: 64, z: 0 },
+      observedAt: 1_600,
+      operationId: 'next-operation',
+    });
+    expect(lattice.cell(DIM, 0, 32, 0)?.hits).toBe(2);
+
+    const free = new CorridorLattice();
+    free.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 1_000 });
+    free.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 3_000 });
+    free.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 6_000 });
+    expect(free.cell(DIM, 0, 32, 0)?.hits).toBe(1);
+    free.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 9_000 });
+    free.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 11_000 });
+    expect(free.cell(DIM, 0, 32, 0)?.hits).toBe(2);
+  });
+
+  it('evicts cold cells before hot trunk or doorway cells under capacity pressure', () => {
+    const lattice = new CorridorLattice({ maxCellsPerDim: 20 });
+
+    // Hot trunk: one bucket measured by five distinct delegations.
+    for (let i = 0; i < 5; i += 1) {
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: { x: 0, y: 64, z: 0 },
+        observedAt: 1_000 + i,
+        operationId: `trunk-${i}`,
+      });
+    }
+    // Hot doorway bucket.
+    for (let i = 0; i < 2; i += 1) {
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: { x: 100, y: 64, z: 100 },
+        observedAt: 2_000 + i,
+        operationId: `door-${i}`,
+        isDoorway: true,
+      });
+    }
+
+    let at = 10_000;
+    for (let i = 0; i < 220; i += 1) {
+      at += 5_000;
+      lattice.recordMeasuredTransition({ dim: DIM, position: { x: 1_000 + i * 4, y: 64, z: 0 }, observedAt: at });
+    }
+
+    expect(lattice.cellCount(DIM)).toBeLessThanOrEqual(20);
+    const trunk = lattice.cell(DIM, 0, 32, 0);
+    const doorway = lattice.cell(DIM, 50, 32, 50);
+    expect(trunk?.hits).toBe(5);
+    expect(doorway?.hits).toBe(2);
+    expect(doorway?.flags).toBe(CORRIDOR_FLAG_DOORWAY);
+    expect(trunk).not.toBeNull();
+  });
+
+  it('rejects out-of-26-neighborhood bucket deltas without corrupting outMask bits', () => {
+    const lattice = new CorridorLattice();
+    // Valid 4-block drop from even y=64 (by=32) to y=60 (by=30) spans Δby=-2 (>1 bucket).
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 1_000, operationId: 'drop4' });
+    const res = lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 60, z: 0 }, observedAt: 1_500, operationId: 'drop4' });
+    expect(res.edgeAdded).toBe(false);
+    expect(lattice.cell(DIM, 0, 32, 0)?.outMask).toBe(0);
+
+    // Non-adjacent reportCorridorBlocked must never clear or corrupt an unrelated valid bit.
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 6_000, operationId: 'adj' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 2, y: 64, z: 0 }, observedAt: 6_200, operationId: 'adj' });
+    const maskBefore = lattice.cell(DIM, 0, 32, 0)?.outMask;
+    expect(maskBefore).not.toBe(0);
+    for (let i = 0; i < 3; i += 1) {
+      lattice.reportCorridorBlocked({
+        dim: DIM,
+        fromBucketKey: `${DIM}|0,32,0`,
+        toBucketKey: `${DIM}|3,32,0`,
+        reason: 'blocked_geometry',
+      });
+    }
+    expect(lattice.cell(DIM, 0, 32, 0)?.outMask).toBe(maskBefore);
+  });
+});
+
+describe('corridor lattice VoxelMap change-report invalidation', () => {
+  it('cools lower Y-neighbor bucket when a solid block is placed at head height on an even y', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    // Stance at y=63 lives in by=31; its head cell is at y=64 (by=32).
+    const a = { x: 0, y: 63, z: 0 };
+    const b = { x: 2, y: 63, z: 0 };
+    seedAir(map, a, 100);
+    seedAir(map, b, 110);
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'head' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100, operationId: 'head' });
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+
+    observe(map, STONE, { x: 2, y: 64, z: 0 }, 2_000);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).toBeNull();
+  });
+
+  it('cools incident edges when a wall is built and revives after a measured walk', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const b = { x: 2, y: 64, z: 0 };
+    seedAir(map, a, 100);
+    seedAir(map, b, 110);
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'build' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100, operationId: 'build' });
+
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+
+    observe(map, STONE, b, 2_000); // air -> stone: wall built at the destination
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).toBeNull();
+
+    observe(map, AIR, b, 3_000); // stone -> air (still cooled; not evidence of a route)
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 4_000, operationId: 'rebuild' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 4_100, operationId: 'rebuild' });
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+
+    observe(map, DOOR, b, 5_000); // door toggle preserves the directed bit
+    expect(lattice.cell(DIM, 1, 32, 0)?.flags).toBe(CORRIDOR_FLAG_DOORWAY);
+    expect(hasEdge(lattice, a, b)).toBe(true);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+  });
+
+  it('cools the bucket above when floor support is removed', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 66, z: 0 };
+    const b = { x: 2, y: 66, z: 0 };
+    const floor = { x: 2, y: 65, z: 0 };
+    seedAir(map, a, 100);
+    seedAir(map, b, 110);
+    observe(map, STONE, floor, 120);
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'bridge' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100, operationId: 'bridge' });
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+
+    observe(map, AIR, floor, 2_000); // stone -> air: the bridge under the stance is gone
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).toBeNull();
+  });
+
+  it('skips a start snap candidate hidden behind an observed solid wall', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    observe(map, STONE, { x: 1, y: 64, z: 0 }, 100);
+    observe(map, STONE, { x: 1, y: 65, z: 0 }, 110);
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 2, y: 64, z: 0 }, observedAt: 1_000 });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: -2, y: 64, z: 0 }, observedAt: 10_000 });
+
+    const plan = lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: -2, y: 64, z: 0 },
+    });
+    expect(plan).not.toBeNull();
+    expect(plan?.waypoints[0]).toEqual({ x: -2, y: 64, z: 0 });
+  });
+});
+
+describe('corridor lattice blocked reporting', () => {
+  it('preserves a doorway-closed edge, cools once, clears on the second geometry failure and revives on a walk', () => {
+    const lattice = new CorridorLattice();
+    const a = { x: 0, y: 64, z: 0 };
+    const b = { x: 2, y: 64, z: 0 };
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000 });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100 });
+    const fromKey = bucketKey(a.x, a.y, a.z);
+    const toKey = bucketKey(b.x, b.y, b.z);
+
+    lattice.reportCorridorBlocked({ dim: DIM, fromBucketKey: fromKey, toBucketKey: toKey, reason: 'door_closed' });
+    expect(hasEdge(lattice, a, b)).toBe(true);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+
+    lattice.reportCorridorBlocked({ dim: DIM, fromBucketKey: fromKey, toBucketKey: toKey, reason: 'blocked_geometry' });
+    expect(hasEdge(lattice, a, b)).toBe(true); // first failure only cools
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).toBeNull();
+
+    lattice.reportCorridorBlocked({ dim: DIM, fromBucketKey: fromKey, toBucketKey: toKey, reason: 'blocked_geometry' });
+    expect(hasEdge(lattice, a, b)).toBe(false); // second failure clears the directed bit
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).toBeNull();
+
+    // Actually walking the transition again revives the edge and clears cooldown.
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 10_000 });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 10_100 });
+    expect(hasEdge(lattice, a, b)).toBe(true);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: b })).not.toBeNull();
+  });
+});
+
+describe('corridor relay resolution', () => {
+  it('thins a multi-turn corridor while preserving doorway buckets and the turn', () => {
+    const lattice = new CorridorLattice();
+    let at = 1_000;
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: at, operationId: 'path' });
+    for (let x = 2; x <= 16; x += 2) {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position: { x, y: 64, z: 0 }, observedAt: at, operationId: 'path' });
+    }
+    for (let z = 2; z <= 16; z += 2) {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position: { x: 16, y: 64, z }, observedAt: at, operationId: 'path' });
+    }
+    // Mark an interior straight-run bucket as a doorway; it must survive thinning.
+    lattice.recordMeasuredTransition({
+      dim: DIM,
+      position: { x: 8, y: 64, z: 0 },
+      observedAt: at + 100,
+      operationId: 'door',
+      isDoorway: true,
+    });
+
+    const plan = lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 16, y: 64, z: 16 },
+      maxSpacingMeters: 14,
+    });
+    expect(plan).not.toBeNull();
+    expect(plan?.source).toBe('corridor_lattice');
+    expect(plan?.totalHops).toBe(16);
+    expect(plan?.waypoints[0]).toEqual({ x: 0, y: 64, z: 0 });
+    expect(plan?.waypoints.at(-1)).toEqual({ x: 16, y: 64, z: 16 });
+    const points = plan?.waypoints.map((point) => `${point.x},${point.y},${point.z}`) ?? [];
+    expect(points).toContain('16,64,0'); // the 90° turn
+    expect(points).toContain('8,64,0'); // the doorway bucket
+    expect(plan?.bucketKeys.length).toBe(17);
+  });
+
+  it('retries once with an alternative path when resident voxels block a sampled waypoint', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const blocked = { x: 0, y: 64, z: 2 };
+    const goal = { x: 2, y: 64, z: 2 };
+    const d = { x: 2, y: 64, z: 0 };
+    const e = { x: 4, y: 64, z: 0 };
+    const f = { x: 4, y: 64, z: 2 };
+
+    seedAir(map, a, 100);
+    seedAir(map, blocked, 110);
+    seedAir(map, goal, 120);
+    seedAir(map, d, 130);
+    seedAir(map, e, 140);
+    seedAir(map, f, 150);
+    // The direct corner bucket is blocked before any lattice edge exists.
+    observe(map, STONE, blocked, 160);
+
+    let at = 1_000;
+    const walk = (position: { x: number; y: number; z: number }): void => {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: 'network' });
+    };
+    // Direct route: a -> blocked -> goal (the blocked cell is a 90° turn, kept).
+    walk(a);
+    walk(blocked);
+    walk(goal);
+    // Alternative route: a -> d -> e -> f -> goal.
+    walk(a);
+    walk(d);
+    walk(e);
+    walk(f);
+    walk(goal);
+
+    const plan = lattice.resolveCorridorRelays({ dim: DIM, from: a, to: goal });
+    expect(plan).not.toBeNull();
+    const points = plan?.waypoints.map((point) => `${point.x},${point.y},${point.z}`) ?? [];
+    expect(points).not.toContain('0,64,2');
+    expect(points.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('corridor read-only queries', () => {
+  it('lists vertical shaft entries by horizontal distance and filters shallow components', () => {
+    const lattice = new CorridorLattice();
+    let at = 1_000;
+    // Deep shaft at x=5, closest to the reference.
+    for (let y = 40; y <= 60; y += 2) {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position: { x: 5, y, z: 0 }, observedAt: at, operationId: 'shaft-a' });
+    }
+    // Deep shaft at x=30.
+    at += 10_000;
+    for (let y = 30; y <= 50; y += 2) {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position: { x: 30, y, z: 0 }, observedAt: at, operationId: 'shaft-b' });
+    }
+    // Shallow component that must be filtered out.
+    at += 10_000;
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 100, y: 64, z: 0 }, observedAt: at });
+    at += 100;
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 100, y: 66, z: 0 }, observedAt: at });
+
+    const entries = lattice.queryCorridorEntries({
+      dim: DIM,
+      reference: { x: 10, y: 64, z: 0 },
+      minVerticalSpan: 10,
+      limit: 5,
+    });
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.entry).toEqual({ x: 5, y: 60, z: 0 });
+    expect(entries[0]?.distance).toBe(5);
+    expect(entries[0]?.minY).toBe(40);
+    expect(entries[0]?.maxY).toBe(60);
+    expect(entries[0]?.hits).toBe(11);
+    expect(entries[1]?.entry.x).toBe(30);
+    expect(entries[1]?.distance).toBe(20);
+  });
+
+  it('reports the nearest corridor point with directed reachability from a reference', () => {
+    const lattice = new CorridorLattice();
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 0, y: 64, z: 0 }, observedAt: 1_000, operationId: 'a' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 2, y: 64, z: 0 }, observedAt: 1_100, operationId: 'a' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: { x: 40, y: 64, z: 0 }, observedAt: 10_000 });
+
+    const connected = lattice.queryNearestCorridor({
+      dim: DIM,
+      target: { x: 2, y: 64, z: 0 },
+      reference: { x: 0, y: 64, z: 0 },
+    });
+    expect(connected).toMatchObject({
+      nearestPoint: { x: 2, y: 64, z: 0 },
+      distance: 0,
+      connectedFromReference: true,
+    });
+
+    const disconnected = lattice.queryNearestCorridor({
+      dim: DIM,
+      target: { x: 39, y: 64, z: 0 },
+      reference: { x: 0, y: 64, z: 0 },
+    });
+    expect(disconnected?.nearestPoint).toEqual({ x: 40, y: 64, z: 0 });
+    expect(disconnected?.distance).toBe(1);
+    expect(disconnected?.connectedFromReference).toBe(false);
+
+    const unknown = lattice.queryNearestCorridor({ dim: DIM, target: { x: 2, y: 64, z: 0 } });
+    expect(unknown?.connectedFromReference).toBe('unknown');
+
+    expect(lattice.queryNearestCorridor({ dim: DIM, target: { x: 100, y: 64, z: 0 }, maxRadius: 10 })).toBeNull();
+  });
+});
+
+describe('corridor lattice SQLite persistence', () => {
+  it('round-trips buckets as prior-session state and clears only the lattice', async () => {
+    const dbPath = makeDbPath();
+    const first = await openSpatialSession({ databasePath: dbPath, worldId: WORLD, gameVersion: '1.20.1' });
+    first.voxel.beginSession('s1');
+    observe(first.voxel, STONE, { x: 10, y: 64, z: 10 }, 1_000);
+    const a = { x: 0, y: 64, z: 0 };
+    const b = { x: 2, y: 64, z: 0 };
+    first.corridor.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 's1' });
+    first.corridor.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100, operationId: 's1' });
+    await first.checkpoint();
+    await first.close();
+
+    const inspect = new Database(dbPath, { readonly: true });
+    expect((inspect.prepare('SELECT COUNT(*) AS n FROM corridor_lattice_cells').get() as { n: number }).n).toBe(2);
+    expect((inspect.prepare('SELECT COUNT(*) AS n FROM spatial_sections').get() as { n: number }).n).toBe(1);
+    inspect.close();
+
+    const reopened = await openSpatialSession({ databasePath: dbPath, worldId: WORLD });
+    try {
+      const restored = reopened.corridor.cell(DIM, 0, 32, 0);
+      expect(restored).not.toBeNull();
+      expect(restored?.anchor).toEqual(a);
+      expect(restored?.fromPriorSession).toBe(true);
+      expect(restored !== null && (restored.outMask & (1 << directionTo(a, b))) !== 0).toBe(true);
+      expect(reopened.voxel.cellAt(DIM, 10, 64, 10)).toMatchObject({ observed: true });
+
+      await reopened.clearCorridorLattice();
+      expect(reopened.corridor.cell(DIM, 0, 32, 0)).toBeNull();
+      expect(reopened.voxel.cellAt(DIM, 10, 64, 10)).toMatchObject({ observed: true });
+    } finally {
+      await reopened.close();
+    }
+
+    const afterClear = new Database(dbPath, { readonly: true });
+    expect((afterClear.prepare('SELECT COUNT(*) AS n FROM corridor_lattice_cells').get() as { n: number }).n).toBe(0);
+    expect((afterClear.prepare('SELECT COUNT(*) AS n FROM spatial_sections').get() as { n: number }).n).toBe(1);
+    afterClear.close();
+
+    const reopenedAgain = await openSpatialSession({ databasePath: dbPath, worldId: WORLD });
+    try {
+      expect(reopenedAgain.corridor.cell(DIM, 0, 32, 0)).toBeNull();
+      expect(reopenedAgain.voxel.cellAt(DIM, 10, 64, 10)).toMatchObject({ observed: true });
+    } finally {
+      await reopenedAgain.close();
+    }
+  });
+});

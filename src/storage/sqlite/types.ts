@@ -12,6 +12,7 @@
  */
 
 import type { ActionRecord } from '../../navigation/types.js';
+import type { CorridorCellKey, CorridorCellRecord, CorridorLattice, CorridorLatticeOptions } from '../../navigation/corridor-lattice.js';
 import type { Observation, ObservationGap } from '../../observation/types.js';
 import type {
   FactCheckpointSnapshot,
@@ -575,6 +576,8 @@ export interface OpenSpatialSessionOptions {
   residencyLimits?: ResidencyLimits;
   /** Bound for worker open/checkpoint/close/flush waits. Default 30000 ms. */
   timeoutMs?: number;
+  /** Options for the disposable measured corridor lattice. */
+  corridorOptions?: CorridorLatticeOptions;
 }
 
 /** Result of `SpatialSession.loadSections`. */
@@ -696,6 +699,11 @@ export interface SpatialSession {
   /** Counts/marker of the retired history/topology rows, read at open as metadata only. */
   readonly legacyStoreSummary: LegacyStoreSummary;
   readonly voxel: VoxelMap;
+  /**
+   * Disposable measured corridor lattice derived from grounded walking
+   * transitions. Clearing it never changes voxel truth.
+   */
+  readonly corridor: CorridorLattice;
   /** World-scoped placement, chunk-visit and portal-crossing ledger. */
   readonly ledger: LedgerStore;
   /**
@@ -760,6 +768,11 @@ export interface SpatialSession {
   pinSections(keys: readonly SectionKey[]): { token: string; keys: SectionKey[] };
   /** Release pin leases by token; releasing an unknown token is a no-op. */
   releasePins(tokens: readonly string[]): void;
+  /**
+   * Drop every corridor bucket in memory and delete this world's committed
+   * corridor rows. Voxel sections and the other domains are untouched.
+   */
+  clearCorridorLattice(): Promise<void>;
   /**
    * Acquire the session-wide operation gate shared by every working-set manager and
    * the direct load/checkpoint entries. Throws `PersistenceError('busy')` when any
@@ -889,6 +902,16 @@ export type WorkerRequest =
        * under, supplied by the caller (never guessed by the worker).
        */
       gameVersion?: string;
+      /**
+       * Corridor lattice persistence mode. `none` never touches lattice rows;
+       * `delta` upserts the changed buckets and deletes the evicted/cleared ones
+       * in the same transaction.
+       */
+      corridorMode?: 'none' | 'delta';
+      /** Captured corridor lattice revision. */
+      corridorRevision?: number;
+      /** Changed and deleted lattice rows for `delta`. */
+      corridorBatch?: { upserts: CorridorCellRecord[]; deletes: CorridorCellKey[] };
     }
   | {
       type: 'load_sections';
@@ -965,6 +988,8 @@ export type WorkerResponse =
       legacyStore: LegacyStoreSummary;
       /** Minecraft game version recorded on the voxel baseline, or null. */
       gameVersion: string | null;
+      /** Committed measured corridor rows for this world (empty when none). */
+      corridorCells: CorridorCellRecord[];
     }
   | {
       type: 'directory_page_ok';

@@ -1184,7 +1184,7 @@ describe('v3 → v4 journal migration', () => {
     expect(schemaVersion(dbPath)).toBe('3');
 
     const reopened = await openSpatialSession({ databasePath: dbPath, worldId: WORLD });
-    expect(schemaVersion(dbPath)).toBe('10');
+    expect(schemaVersion(dbPath)).toBe('11');
     expect(checkpointColumns(dbPath)).toEqual(
       expect.arrayContaining(['journal_revision', 'has_journal', 'topology_extras']),
     );
