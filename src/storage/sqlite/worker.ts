@@ -15,6 +15,7 @@ import Database from 'better-sqlite3';
 import { VOXEL_SECTION_PAYLOAD_VERSION } from '../../constants.js';
 import { MAX_PRUNE_SECTIONS, VOXEL_FRAME_BYTES } from './types.js';
 import type { ActionRecord } from '../../navigation/types.js';
+import type { CorridorCellKey, CorridorCellRecord } from '../../navigation/corridor-lattice.js';
 import { JournalConflictError, canonicalizeJournalRecord } from './journal.js';
 import type {
   FactSourceGap,
@@ -68,7 +69,10 @@ import {
 } from './migration.js';
 import type { MigrationRowMeta } from './migration.js';
 
-const SCHEMA_VERSION = 10;
+const SCHEMA_VERSION = 11;
+
+/** v11 adds the disposable measured corridor lattice index. */
+const CORRIDOR_LATTICE_TABLE = 'corridor_lattice_cells';
 
 /** Retired route tables. They may exist in an older database but are never written. */
 const RETIRED_ROUTE_TABLES = new Set([
@@ -105,6 +109,25 @@ const KNOWN_TABLES_V8 = new Set(KNOWN_TABLES_V6);
 /** v9 adds the semantic-facts domain. No legacy table is removed or rewritten. */
 const FACT_TABLES = ['fact_places', 'fact_resources', 'fact_containers', 'fact_domain'] as const;
 const KNOWN_TABLES_V9 = new Set([...KNOWN_TABLES_V8, ...FACT_TABLES]);
+
+/** v11 adds the disposable corridor lattice table. */
+const KNOWN_TABLES_V11 = new Set([...KNOWN_TABLES_V9, CORRIDOR_LATTICE_TABLE]);
+
+/** Required columns for the disposable measured corridor lattice index. */
+const REQUIRED_COLUMNS_CORRIDOR_LATTICE: Record<string, 'INTEGER' | 'TEXT'> = {
+  world_id: 'TEXT',
+  dim: 'TEXT',
+  bx: 'INTEGER',
+  by: 'INTEGER',
+  bz: 'INTEGER',
+  ax: 'INTEGER',
+  ay: 'INTEGER',
+  az: 'INTEGER',
+  out_mask: 'INTEGER',
+  hits: 'INTEGER',
+  last_visited_at: 'INTEGER',
+  flags: 'INTEGER',
+};
 
 /** Required columns + the SQLite type affinity the read/write logic relies on (v1). */
 const REQUIRED_COLUMNS_V1: Record<string, Record<string, 'INTEGER' | 'TEXT'>> = {
@@ -369,6 +392,12 @@ const REQUIRED_COLUMNS_V10: Record<string, Record<string, 'INTEGER' | 'TEXT'>> =
   fact_domain: REQUIRED_COLUMNS_V9.fact_domain!,
 };
 
+/** v11 is the current schema: v10 plus the disposable corridor lattice table. */
+const REQUIRED_COLUMNS_V11: Record<string, Record<string, 'INTEGER' | 'TEXT'>> = {
+  ...REQUIRED_COLUMNS_V10,
+  [CORRIDOR_LATTICE_TABLE]: REQUIRED_COLUMNS_CORRIDOR_LATTICE,
+};
+
 const SCHEMA_SQL = `
 CREATE TABLE schema_meta (
   key TEXT PRIMARY KEY,
@@ -411,6 +440,24 @@ CREATE TABLE spatial_sections (
   PRIMARY KEY (world_id, id)
 );
 CREATE INDEX spatial_sections_world_coords ON spatial_sections (world_id, dimension, cx, cz, sy);
+
+-- Disposable measured corridor lattice. Clearing or rebuilding this table never
+-- changes voxel truth; it is a derived index over actually walked transitions.
+CREATE TABLE corridor_lattice_cells (
+  world_id TEXT NOT NULL,
+  dim TEXT NOT NULL,
+  bx INTEGER NOT NULL,
+  by INTEGER NOT NULL,
+  bz INTEGER NOT NULL,
+  ax INTEGER NOT NULL,
+  ay INTEGER NOT NULL,
+  az INTEGER NOT NULL,
+  out_mask INTEGER NOT NULL,
+  hits INTEGER NOT NULL,
+  last_visited_at INTEGER NOT NULL,
+  flags INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (world_id, dim, bx, by, bz)
+);
 
 CREATE TABLE action_records (
   world_id TEXT NOT NULL,
@@ -555,6 +602,11 @@ interface PreparedVoxelSnapshot {
   bytes: number;
 }
 
+interface PreparedCorridorBatch {
+  upserts: CorridorCellRecord[];
+  deletes: CorridorCellKey[];
+}
+
 interface PreparedAction {
   id: string;
   sessionId: string;
@@ -576,6 +628,66 @@ interface PreparedJournal {
   actions: PreparedAction[];
   events: PreparedEvent[];
   bytes: number;
+}
+
+/** Validate the disposable lattice batch at the worker boundary. */
+function prepareCorridorBatch(batch: {
+  upserts: CorridorCellRecord[];
+  deletes: CorridorCellKey[];
+}): PreparedCorridorBatch {
+  const upserts: CorridorCellRecord[] = [];
+  for (const record of batch.upserts) {
+    const dim = record.dim;
+    if (typeof dim !== 'string' || dim.length === 0) {
+      throw new Error('corridor record dim must be a non-empty string');
+    }
+    const coords = [record.bx, record.by, record.bz, record.anchor.x, record.anchor.y, record.anchor.z];
+    if (!coords.every((value) => Number.isSafeInteger(value))) {
+      throw new Error('corridor record coordinates must be safe integers');
+    }
+    if (
+      Math.floor(record.anchor.x / 2) !== record.bx
+      || Math.floor(record.anchor.y / 2) !== record.by
+      || Math.floor(record.anchor.z / 2) !== record.bz
+    ) {
+      throw new Error('corridor record anchor does not lie inside its bucket');
+    }
+    if (!Number.isSafeInteger(record.outMask) || record.outMask < 0 || record.outMask >= 1 << 26) {
+      throw new Error(`corridor record outMask is out of range: ${String(record.outMask)}`);
+    }
+    if (!Number.isSafeInteger(record.hits) || record.hits < 0 || record.hits > 65_535) {
+      throw new Error(`corridor record hits is out of range: ${String(record.hits)}`);
+    }
+    if (!Number.isSafeInteger(record.lastVisitedAt) || record.lastVisitedAt < 0) {
+      throw new Error(`corridor record lastVisitedAt is out of range: ${String(record.lastVisitedAt)}`);
+    }
+    if (!Number.isSafeInteger(record.flags) || record.flags < 0) {
+      throw new Error(`corridor record flags is out of range: ${String(record.flags)}`);
+    }
+    upserts.push({
+      dim,
+      bx: record.bx,
+      by: record.by,
+      bz: record.bz,
+      anchor: { x: record.anchor.x, y: record.anchor.y, z: record.anchor.z },
+      outMask: record.outMask,
+      hits: record.hits,
+      lastVisitedAt: record.lastVisitedAt,
+      flags: record.flags,
+      fromPriorSession: record.fromPriorSession === true,
+    });
+  }
+  const deletes: CorridorCellKey[] = [];
+  for (const key of batch.deletes) {
+    if (typeof key.dim !== 'string' || key.dim.length === 0) {
+      throw new Error('corridor delete dim must be a non-empty string');
+    }
+    if (![key.bx, key.by, key.bz].every((value) => Number.isSafeInteger(value))) {
+      throw new Error('corridor delete bucket coordinates must be safe integers');
+    }
+    deletes.push({ dim: key.dim, bx: key.bx, by: key.by, bz: key.bz });
+  }
+  return { upserts, deletes };
 }
 
 let db: Database.Database | null = null;
@@ -645,6 +757,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -661,6 +774,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -676,6 +790,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -690,6 +805,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -703,6 +819,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -715,6 +832,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -726,6 +844,7 @@ function openDatabase(databasePath: string): Database.Database {
     upgradeV7ToV8(connection, databasePath);
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -736,6 +855,7 @@ function openDatabase(databasePath: string): Database.Database {
     }
     upgradeV8ToV9(connection, databasePath);
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     return connection;
   }
 
@@ -747,13 +867,24 @@ function openDatabase(databasePath: string): Database.Database {
       assertRequiredColumns(connection, table, columns);
     }
     upgradeV9ToV10(connection, databasePath);
+    upgradeV10ToV11(connection, databasePath);
     assertFactMigrationMeta(connection);
     return connection;
   }
 
-  // version === SCHEMA_VERSION (10).
-  validateKnownTables(connection, names, KNOWN_TABLES_V9);
-  for (const [table, columns] of Object.entries(REQUIRED_COLUMNS_V10)) {
+  if (version === 10) {
+    validateKnownTables(connection, names, KNOWN_TABLES_V9);
+    for (const [table, columns] of Object.entries(REQUIRED_COLUMNS_V10)) {
+      assertRequiredColumns(connection, table, columns);
+    }
+    upgradeV10ToV11(connection, databasePath);
+    assertFactMigrationMeta(connection);
+    return connection;
+  }
+
+  // version === SCHEMA_VERSION (11).
+  validateKnownTables(connection, names, KNOWN_TABLES_V11);
+  for (const [table, columns] of Object.entries(REQUIRED_COLUMNS_V11)) {
     assertRequiredColumns(connection, table, columns);
   }
   assertFactMigrationMeta(connection);
@@ -766,6 +897,10 @@ function validateKnownTables(
   known: Set<string>,
 ): void {
   for (const name of names) {
+    // The corridor lattice is a disposable derived index. A downgraded copy of a
+    // newer database may still carry it while its version marker points at an
+    // older schema; it is harmless and is never read before the v11 upgrade.
+    if (name === CORRIDOR_LATTICE_TABLE) continue;
     if (!known.has(name)) {
       connection.close();
       throw new Error(`unknown table "${name}" in database`);
@@ -1170,6 +1305,36 @@ function upgradeV9ToV10(connection: Database.Database, databasePath: string): vo
   tx();
 }
 
+/**
+ * Add the disposable corridor lattice index. No existing domain is read,
+ * rewritten or deleted; clearing this table never changes voxel truth.
+ */
+function upgradeV10ToV11(connection: Database.Database, databasePath: string): void {
+  const backupPath = `${databasePath}.pre-v11-${randomUUID()}`;
+  connection.prepare('VACUUM INTO ?').run(backupPath);
+  const tx = connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS corridor_lattice_cells (
+        world_id TEXT NOT NULL,
+        dim TEXT NOT NULL,
+        bx INTEGER NOT NULL,
+        by INTEGER NOT NULL,
+        bz INTEGER NOT NULL,
+        ax INTEGER NOT NULL,
+        ay INTEGER NOT NULL,
+        az INTEGER NOT NULL,
+        out_mask INTEGER NOT NULL,
+        hits INTEGER NOT NULL,
+        last_visited_at INTEGER NOT NULL,
+        flags INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (world_id, dim, bx, by, bz)
+      )
+    `);
+    connection.prepare("UPDATE schema_meta SET value = '11' WHERE key = 'schema_version'").run();
+  });
+  tx();
+}
+
 /** Record the facts-model migration version/target in the same schema authority. */
 function writeFactMigrationMeta(connection: Database.Database): void {
   const write = connection.prepare(
@@ -1397,6 +1562,7 @@ function writeCheckpoint(
   journal: { mode: 'none' | 'append'; revision: number; prepared: PreparedJournal },
   ledger: { mode: 'none' | 'full' | 'delta'; revision: number; prepared: PreparedLedgerWrite | null },
   facts: { mode: 'none' | 'full'; prepared: PreparedFacts | null; completeLegacyMigration?: boolean },
+  corridor: { mode: 'none' | 'delta'; prepared: PreparedCorridorBatch | null },
   resolved: ResolvedSnapshotLimits,
   resolvedJournal: ResolvedJournalLimits,
 ): {
@@ -1585,6 +1751,43 @@ function writeCheckpoint(
           connection.prepare('INSERT INTO schema_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
             .run('curio_semantic_migration_v1:' + wId, '1');
         }
+      }
+    }
+
+    // The corridor lattice is a disposable derived index: deletes then upserts
+    // in the same transaction. No voxel, fact, ledger or journal row depends on
+    // it, so a rebuild can never corrupt voxel truth.
+    if (corridor.mode === 'delta') {
+      if (corridor.prepared === null) throw new Error('corridor save mode requires a prepared batch');
+      const deleteCell = connection.prepare(
+        'DELETE FROM corridor_lattice_cells WHERE world_id = ? AND dim = ? AND bx = ? AND by = ? AND bz = ?',
+      );
+      for (const key of corridor.prepared.deletes) {
+        deleteCell.run(wId, key.dim, key.bx, key.by, key.bz);
+      }
+      const upsertCell = connection.prepare(
+        'INSERT INTO corridor_lattice_cells '
+        + '(world_id, dim, bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags) '
+        + 'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+        + 'ON CONFLICT(world_id, dim, bx, by, bz) DO UPDATE SET '
+        + 'ax = excluded.ax, ay = excluded.ay, az = excluded.az, out_mask = excluded.out_mask, '
+        + 'hits = excluded.hits, last_visited_at = excluded.last_visited_at, flags = excluded.flags',
+      );
+      for (const record of corridor.prepared.upserts) {
+        upsertCell.run(
+          wId,
+          record.dim,
+          record.bx,
+          record.by,
+          record.bz,
+          record.anchor.x,
+          record.anchor.y,
+          record.anchor.z,
+          record.outMask,
+          record.hits,
+          record.lastVisitedAt,
+          record.flags,
+        );
       }
     }
 
@@ -2932,6 +3135,40 @@ function sectionIdentity(row: {
   return [dim, cx, cz, sy];
 }
 
+/** Read this world's committed corridor lattice rows. Never decoded or derived. */
+function loadCorridorCells(connection: Database.Database, wId: string): CorridorCellRecord[] {
+  const rows = connection
+    .prepare(
+      'SELECT dim, bx, by, bz, ax, ay, az, out_mask, hits, last_visited_at, flags '
+      + 'FROM corridor_lattice_cells WHERE world_id = ? ORDER BY dim, bx, by, bz',
+    )
+    .all(wId) as {
+      dim: string;
+      bx: number;
+      by: number;
+      bz: number;
+      ax: number;
+      ay: number;
+      az: number;
+      out_mask: number;
+      hits: number;
+      last_visited_at: number;
+      flags: number;
+    }[];
+  return rows.map((row) => ({
+    dim: row.dim,
+    bx: row.bx,
+    by: row.by,
+    bz: row.bz,
+    anchor: { x: row.ax, y: row.ay, z: row.az },
+    outMask: row.out_mask,
+    hits: row.hits,
+    lastVisitedAt: row.last_visited_at,
+    flags: row.flags,
+    fromPriorSession: true,
+  }));
+}
+
 function handleOpen(msg: WorkerRequest & { type: 'open' }): void {
   const connection = openDatabase(msg.databasePath);
   db = connection;
@@ -2989,6 +3226,7 @@ function handleOpen(msg: WorkerRequest & { type: 'open' }): void {
     const ledger = loadLedger(connection, msg.worldId, ledgerLimits);
     ledgerBaselineCheckpointId = ledger.baselineCheckpointId;
     ledgerSnapshot = ledger.snapshot;
+    const corridorCells = loadCorridorCells(connection, msg.worldId);
     respond({
       type: 'open_ok',
       requestId: msg.requestId,
@@ -3008,6 +3246,7 @@ function handleOpen(msg: WorkerRequest & { type: 'open' }): void {
       legacyFactsMigrationVersion: readSchemaMeta(db!, 'curio_semantic_migration_v1:' + msg.worldId) === '1' ? 1 : 0,
       legacyStore,
       gameVersion: voxelBaselineCheckpoint?.game_version ?? null,
+      corridorCells,
     });
   } catch (err) {
     db = null;
@@ -3098,10 +3337,30 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
     respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'game version must be a non-empty string' });
     return;
   }
+  const corridorMode = msg.corridorMode ?? 'none';
+  if (corridorMode !== 'none' && corridorMode !== 'delta') {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'invalid corridor save mode' });
+    return;
+  }
+  const corridorRevision = msg.corridorRevision ?? 0;
+  if (!Number.isSafeInteger(corridorRevision) || corridorRevision < 0) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'corridor revision must be a non-negative safe integer' });
+    return;
+  }
+  if (corridorMode === 'none' && msg.corridorBatch !== undefined) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'corridor mode none must not carry a batch' });
+    return;
+  }
+  if (corridorMode === 'delta' && msg.corridorBatch === undefined) {
+    respond({ type: 'error', requestId: msg.requestId, kind: 'invalid_argument', message: 'corridor mode delta requires a batch' });
+    return;
+  }
+
   let preparedVoxel: PreparedVoxelSnapshot | null = null;
   let preparedJournal: PreparedJournal;
   let preparedLedger: PreparedLedgerWrite | null = null;
   let preparedFacts: PreparedFacts | null = null;
+  let preparedCorridor: PreparedCorridorBatch | null = null;
   try {
     if (msg.voxelMode !== 'none') {
       if (msg.voxelSnapshot.worldId !== worldId) {
@@ -3135,6 +3394,9 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
         throw new Error('facts revision does not match the captured snapshot revision');
       }
     }
+    if (corridorMode === 'delta') {
+      preparedCorridor = prepareCorridorBatch(msg.corridorBatch!);
+    }
   } catch (err) {
     respond({
       type: 'error',
@@ -3165,6 +3427,9 @@ function handleCheckpoint(msg: WorkerRequest & { type: 'checkpoint' }): void {
       mode: factsMode,
       prepared: preparedFacts,
       completeLegacyMigration: msg.completeLegacyFactsMigration,
+    }, {
+      mode: corridorMode,
+      prepared: preparedCorridor,
     }, limits, journalLimits);
     committedLedger = committed.ledgerStats;
     voxelStats = committed.voxelStats;

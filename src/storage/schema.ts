@@ -32,4 +32,9 @@ export const TABLE_NAMES = {
   chunkVisits: 'chunk_visits',
   /** Raw portal traversal evidence and out-and-back verifications. */
   portalTraversals: 'portal_traversals',
+  /**
+   * Disposable measured corridor lattice (2×2×2 buckets + directed edges).
+   * Clearing or rebuilding it never changes voxel truth.
+   */
+  corridorLatticeCells: 'corridor_lattice_cells',
 } as const;
