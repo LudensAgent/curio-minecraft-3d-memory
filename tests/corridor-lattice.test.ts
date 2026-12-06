@@ -10,11 +10,12 @@ import {
   CorridorLattice,
   DEFAULT_CORRIDOR_MAX_NODES,
   VoxelMap,
+  corridorBucketCoords,
   corridorBucketKey,
   createCorridorLattice,
 } from '../src/index.js';
 import { MAX_CORRIDOR_RELAY_RETRIES } from '../src/navigation/corridor-lattice.js';
-import type { BlockState, Observation } from '../src/index.js';
+import type { BlockState, CorridorCellRecord, Observation } from '../src/index.js';
 import { openSpatialSession } from '../dist/storage/sqlite/index.js';
 
 const WORLD = 'world';
@@ -23,6 +24,8 @@ const DIM = 'overworld';
 const AIR: BlockState = { name: 'minecraft:air', properties: {} };
 const STONE: BlockState = { name: 'minecraft:stone', properties: {} };
 const DOOR: BlockState = { name: 'minecraft:oak_door', properties: { open: 'true' } };
+const LADDER: BlockState = { name: 'minecraft:ladder', properties: {} };
+const WATER: BlockState = { name: 'minecraft:water', properties: {} };
 
 const tempDirs: string[] = [];
 
@@ -58,6 +61,28 @@ function hasEdge(
   const cell = lattice.cell(DIM, Math.floor(from.x / 2), Math.floor(from.y / 2), Math.floor(from.z / 2));
   if (cell === null) return false;
   return (cell.outMask & (1 << directionTo(from, to))) !== 0;
+}
+
+/** One persisted bucket row, with directed bits for the given outgoing anchors. */
+function snapshotCell(
+  anchor: { x: number; y: number; z: number },
+  outgoing: readonly { x: number; y: number; z: number }[],
+): CorridorCellRecord {
+  const { bx, by, bz } = corridorBucketCoords(anchor);
+  let outMask = 0;
+  for (const target of outgoing) outMask |= 1 << directionTo(anchor, target);
+  return {
+    dim: DIM,
+    bx,
+    by,
+    bz,
+    anchor,
+    outMask,
+    hits: 1,
+    lastVisitedAt: 1_000,
+    flags: 0,
+    fromPriorSession: true,
+  };
 }
 
 let observationSequence = 1;
@@ -889,5 +914,144 @@ describe('corridor lattice bidirectional stairs, slow excavation maxGapMs, and s
     expect(entries[0]?.entry.y).toBe(80);
     expect(entries[0]?.bottom.y).toBe(66);
     expect(entries[0]?.bottom.z).toBe(-14);
+  });
+});
+
+describe('corridor lattice impossible upward steps', () => {
+  it('refuses pillar-up and steeper-than-1:1 edges but keeps walkable rises and drops', () => {
+    const cases: {
+      name: string;
+      from: { x: number; y: number; z: number };
+      to: { x: number; y: number; z: number };
+      expectEdge: boolean;
+    }[] = [
+      { name: 'pillar up one block', from: { x: 0, y: 65, z: 0 }, to: { x: 0, y: 66, z: 0 }, expectEdge: false },
+      { name: 'pillar up two blocks', from: { x: 2, y: 64, z: 0 }, to: { x: 2, y: 66, z: 0 }, expectEdge: false },
+      { name: 'two-to-one cliff', from: { x: 5, y: 64, z: 0 }, to: { x: 6, y: 66, z: 0 }, expectEdge: false },
+      { name: 'one-to-one stair step', from: { x: 9, y: 65, z: 0 }, to: { x: 10, y: 66, z: 0 }, expectEdge: true },
+      { name: 'two-to-two stair run', from: { x: 12, y: 64, z: 0 }, to: { x: 14, y: 66, z: 0 }, expectEdge: true },
+      { name: 'three-block drop', from: { x: 16, y: 67, z: 0 }, to: { x: 16, y: 64, z: 0 }, expectEdge: true },
+    ];
+
+    for (const testCase of cases) {
+      const map = new VoxelMap(WORLD);
+      for (const pos of [testCase.from, testCase.to]) {
+        observe(map, AIR, pos, 100);
+        observe(map, AIR, { x: pos.x, y: pos.y + 1, z: pos.z }, 110);
+        observe(map, STONE, { x: pos.x, y: pos.y - 1, z: pos.z }, 120);
+      }
+      const lattice = new CorridorLattice();
+      lattice.attachVoxelMap(map);
+
+      lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: testCase.from,
+        observedAt: 1_000,
+        operationId: testCase.name,
+      });
+      const result = lattice.recordMeasuredTransition({
+        dim: DIM,
+        position: testCase.to,
+        observedAt: 1_100,
+        operationId: testCase.name,
+      });
+
+      expect(result.edgeAdded, testCase.name).toBe(testCase.expectEdge);
+      expect(hasEdge(lattice, testCase.from, testCase.to), testCase.name).toBe(testCase.expectEdge);
+
+      if (!testCase.expectEdge) {
+        // Only the directed edge is suppressed; the stance is still recorded.
+        const { bx, by, bz } = corridorBucketCoords(testCase.to);
+        const cell = lattice.cell(DIM, bx, by, bz);
+        expect(cell?.anchor, testCase.name).toEqual(testCase.to);
+        expect(cell?.hits, testCase.name).toBe(1);
+        expect(cell?.lastVisitedAt, testCase.name).toBe(1_100);
+      }
+    }
+  });
+
+  it('keeps vertical climbs supported by an observed ladder or water column', () => {
+    // Ladder column: dy = +2 with no horizontal progress. The ladder occupies
+    // the head cell of the lower stance, so the relay recovers its stair tread.
+    const ladderMap = new VoxelMap(WORLD);
+    observe(ladderMap, LADDER, { x: 8, y: 65, z: 0 }, 100);
+    observe(ladderMap, AIR, { x: 8, y: 63, z: 0 }, 110);
+    observe(ladderMap, AIR, { x: 8, y: 64, z: 0 }, 120);
+    observe(ladderMap, STONE, { x: 8, y: 62, z: 0 }, 130);
+    const ladderLattice = new CorridorLattice();
+    ladderLattice.attachVoxelMap(ladderMap);
+
+    const ladderFrom = { x: 8, y: 64, z: 0 };
+    const ladderTo = { x: 8, y: 66, z: 0 };
+    ladderLattice.recordMeasuredTransition({ dim: DIM, position: ladderFrom, observedAt: 1_000 });
+    const ladderResult = ladderLattice.recordMeasuredTransition({ dim: DIM, position: ladderTo, observedAt: 1_100 });
+    expect(ladderResult.edgeAdded).toBe(true);
+    expect(hasEdge(ladderLattice, ladderFrom, ladderTo)).toBe(true);
+
+    const ladderPlan = ladderLattice.resolveCorridorRelays({ dim: DIM, from: ladderFrom, to: ladderTo });
+    expect(ladderPlan).not.toBeNull();
+    expect(ladderPlan?.waypoints[0]).toEqual({ x: 8, y: 63, z: 0 });
+    expect(ladderPlan?.waypoints.at(-1)).toEqual(ladderTo);
+
+    // Water column: dy = +1 with no horizontal progress.
+    const waterMap = new VoxelMap(WORLD);
+    observe(waterMap, WATER, { x: 20, y: 66, z: 0 }, 100);
+    observe(waterMap, STONE, { x: 20, y: 64, z: 0 }, 110);
+    const waterLattice = new CorridorLattice();
+    waterLattice.attachVoxelMap(waterMap);
+
+    const waterFrom = { x: 20, y: 65, z: 0 };
+    const waterTo = { x: 20, y: 66, z: 0 };
+    waterLattice.recordMeasuredTransition({ dim: DIM, position: waterFrom, observedAt: 1_000 });
+    const waterResult = waterLattice.recordMeasuredTransition({ dim: DIM, position: waterTo, observedAt: 1_100 });
+    expect(waterResult.edgeAdded).toBe(true);
+    expect(hasEdge(waterLattice, waterFrom, waterTo)).toBe(true);
+
+    const waterPlan = waterLattice.resolveCorridorRelays({ dim: DIM, from: waterFrom, to: waterTo });
+    expect(waterPlan).not.toBeNull();
+    expect(waterPlan?.waypoints).toEqual([waterFrom, waterTo]);
+  });
+
+  it('skips poisoned vertical shortcuts restored from a historical snapshot', () => {
+    const start = { x: -16, y: 88, z: 7 };
+    const poisoned = { x: -16, y: 91, z: 7 };
+    const ramp = [
+      { x: -18, y: 89, z: 7 },
+      { x: -20, y: 91, z: 7 },
+      { x: -18, y: 92, z: 7 },
+      { x: -16, y: 92, z: 7 },
+    ];
+    const middle = ramp[1]!;
+    const goal = ramp[3]!;
+
+    const map = new VoxelMap(WORLD);
+    for (const pos of [start, middle, goal]) {
+      observe(map, AIR, pos, 100);
+      observe(map, AIR, { x: pos.x, y: pos.y + 1, z: pos.z }, 110);
+      observe(map, STONE, { x: pos.x, y: pos.y - 1, z: pos.z }, 120);
+    }
+
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+    lattice.restoreSnapshot({
+      cells: [
+        snapshotCell(start, [poisoned, ramp[0]!]),
+        snapshotCell(poisoned, []),
+        snapshotCell(ramp[0]!, [ramp[1]!]),
+        snapshotCell(ramp[1]!, [ramp[2]!]),
+        snapshotCell(ramp[2]!, [ramp[3]!]),
+        snapshotCell(ramp[3]!, []),
+      ],
+    });
+
+    const plan = lattice.resolveCorridorRelays({ dim: DIM, from: start, to: goal });
+    expect(plan).not.toBeNull();
+    expect(plan?.waypoints).toEqual([start, middle, goal]);
+    expect(plan?.bucketKeys).not.toContain(corridorBucketKey(DIM, -8, 45, 3));
+
+    // The only edge into the poisoned bucket is the fake vertical climb.
+    const proximity = lattice.queryNearestCorridor({ dim: DIM, target: poisoned, reference: start });
+    expect(proximity?.nearestPoint).toEqual(poisoned);
+    expect(proximity?.connectedFromReference).toBe(false);
   });
 });

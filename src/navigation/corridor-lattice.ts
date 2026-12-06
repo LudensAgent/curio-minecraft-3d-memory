@@ -387,6 +387,25 @@ function isBlockingBlockName(name: string): boolean {
   return !isAirBlockName(name) && !isFluidBlockName(name) && !isDoorwayBlockName(name);
 }
 
+/** Climbable or buoyant blocks that make an otherwise vertical rise traversable. */
+const CLIMBABLE_BLOCK_NAMES: ReadonlySet<string> = new Set([
+  'ladder',
+  'vine',
+  'weeping_vines',
+  'weeping_vines_plant',
+  'twisting_vines',
+  'twisting_vines_plant',
+  'cave_vines',
+  'cave_vines_plant',
+  'scaffolding',
+  'water',
+  'bubble_column',
+]);
+
+function isClimbableBlockName(name: string): boolean {
+  return CLIMBABLE_BLOCK_NAMES.has(bareBlockName(name));
+}
+
 /** Create an empty measured corridor lattice. */
 export function createCorridorLattice(options: CorridorLatticeOptions = {}): CorridorLattice {
   return new CorridorLattice(options);
@@ -505,7 +524,12 @@ export class CorridorLattice {
     if (updated || created) this.touch(cell);
 
     let edgeAdded = false;
-    if (previous !== undefined && !continuityRejected && previous.bucketKey !== key) {
+    if (
+      previous !== undefined
+      && !continuityRejected
+      && previous.bucketKey !== key
+      && !this.isImpossibleUpwardStep(dim, previous.position, position)
+    ) {
       edgeAdded = this.addDirectedEdge(dim, previous.bucketKey, cell);
       if (input.bidirectional === true && Math.abs(position.y - previous.position.y) <= 1) {
         const previousCell = this.cellByKey(previous.bucketKey);
@@ -1042,6 +1066,32 @@ export class CorridorLattice {
     return view.observed ? view.evidence.observation.state.name : null;
   }
 
+  /** True when a ladder, vine, scaffolding or buoyant block supports a climb. */
+  private hasClimbableAt(dim: string, pos: Vec3Like): boolean {
+    const feet = this.voxelBlockName(dim, pos.x, pos.y, pos.z);
+    if (feet !== null && isClimbableBlockName(feet)) return true;
+    const head = this.voxelBlockName(dim, pos.x, pos.y + 1, pos.z);
+    return head !== null && isClimbableBlockName(head);
+  }
+
+  /**
+   * Detect a measured rise that no walk can perform: a pure vertical climb or a
+   * slope steeper than 1:1. Such an edge comes from pillaring up or a 2×2×2
+   * bucket-anchor shift, not from a walkable staircase. A rise within the
+   * horizontal step (1:1 or shallower) is a normal stair step. Without an
+   * attached `VoxelMap` there is no observation to contradict the measurement,
+   * and an observed ladder, vine, scaffolding or water column legitimises the
+   * climb.
+   */
+  private isImpossibleUpwardStep(dim: string, from: Vec3Like, to: Vec3Like): boolean {
+    const dy = to.y - from.y;
+    if (dy <= 0) return false;
+    const dhMax = Math.max(Math.abs(to.x - from.x), Math.abs(to.z - from.z));
+    if (dhMax > 0 && dy <= dhMax) return false;
+    if (this.voxelMap === null) return false;
+    return !this.hasClimbableAt(dim, from) && !this.hasClimbableAt(dim, to);
+  }
+
   private applyVoxelChange(dim: string, pos: Vec3Like, kind: 'inserted' | 'changed' | 'restored', until: number): void {
     const key = bucketKeyForPosition(dim, pos);
     const name = this.voxelBlockName(dim, pos.x, pos.y, pos.z);
@@ -1215,6 +1265,8 @@ export class CorridorLattice {
         if (neighbor === undefined) continue;
         const suspension = this.edgeCooldownUntil.get(edgeKey(cell.key, direction));
         if (suspension !== undefined && suspension > now) continue;
+        // A poisoned historical edge (pillar-up or bucket-anchor shift) is not walkable.
+        if (this.isImpossibleUpwardStep(dim, cell.anchor, neighbor.anchor)) continue;
 
         const stepCost = distance3(cell.anchor, neighbor.anchor)
           * this.hotFactor(neighbor.hits)
@@ -1440,9 +1492,12 @@ export class CorridorLattice {
           cell.by + offset.dy,
           cell.bz + offset.dz,
         );
+        const neighbor = this.cellByKey(neighborKey);
+        if (neighbor === undefined) continue;
+        // Historical pillar-up shortcuts must not claim reachability.
+        if (this.isImpossibleUpwardStep(cell.dim, cell.anchor, neighbor.anchor)) continue;
         if (neighborKey === goalKey) return true;
         if (visited.has(neighborKey)) continue;
-        if (this.cellByKey(neighborKey) === undefined) continue;
         visited.add(neighborKey);
         queue.push(neighborKey);
       }
