@@ -790,13 +790,127 @@ describe('corridor entries in merged components and A* node budget', () => {
       minVerticalSpan: 10,
       limit: 5,
     });
-    expect(entries).toHaveLength(1);
+    // Flat y=60 surface roads are not sloped, so they no longer fuse the deep
+    // shaft and the distant hill into one component. Each vertical branch is
+    // reported separately and sorted by horizontal distance.
+    expect(entries).toHaveLength(2);
     expect(entries[0]?.entry).toEqual({ x: 0, y: 50, z: 0 });
     expect(entries[0]?.bottom).toEqual({ x: 0, y: -60, z: 0 });
     expect(entries[0]?.distance).toBe(0);
     expect(entries[0]?.minY).toBe(-60);
-    expect(entries[0]?.maxY).toBe(112);
-    expect(entries[0]?.hits).toBe(recorded);
+    expect(entries[0]?.maxY).toBe(60);
+    expect(entries[1]?.entry).toEqual({ x: 30, y: 60, z: 0 });
+    expect(entries[1]?.bottom).toEqual({ x: 30, y: 60, z: 0 });
+    expect(entries[1]?.distance).toBe(30);
+    expect(entries[1]?.minY).toBe(60);
+    expect(entries[1]?.maxY).toBe(112);
+    // 61 shaft buckets and the hill's 26 buckets plus the road-end bucket that
+    // is adjacent to the first sloped hill edge.
+    expect(entries[0]?.hits).toBe(61);
+    expect(entries[1]?.hits).toBe(27);
+    expect(recorded).toBe(102);
+  });
+
+  it('separates staircases joined by a flat surface road and keeps switchback landings intact', () => {
+    const lattice = new CorridorLattice();
+    let at = 1_000;
+    const walk = (positions: { x: number; y: number; z: number }[]): void => {
+      for (const position of positions) {
+        at += 100;
+        lattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: 'branches' });
+      }
+    };
+
+    // Old-base staircase: measured bottom-up so its top reaches the shared
+    // y=64 surface where the flat road attaches. Without a VoxelMap the lattice
+    // trusts the measured steps and records the chain as observed.
+    const oldBase: { x: number; y: number; z: number }[] = [];
+    for (let step = 0; step <= 34; step += 1) {
+      oldBase.push({ x: -15, y: 20 + step * 2, z: -30 + step });
+    }
+    // Descend the old-base shaft back to the y=64 surface at z=4.
+    for (let y = 86; y >= 64; y -= 2) {
+      oldBase.push({ x: -15, y, z: 4 });
+    }
+    walk(oldBase);
+
+    // Flat y=64 surface road from the old base to the outpost entrance.
+    const road: { x: number; y: number; z: number }[] = [{ x: -15, y: 64, z: 4 }];
+    let roadX = -15;
+    let roadZ = 4;
+    while (roadX !== 28 || roadZ !== 105) {
+      roadX += Math.sign(28 - roadX) * Math.min(2, Math.abs(28 - roadX));
+      roadZ += Math.sign(105 - roadZ) * Math.min(2, Math.abs(105 - roadZ));
+      road.push({ x: roadX, y: 64, z: roadZ });
+    }
+    walk(road);
+
+    // Outpost staircase descends from the road end to (28, 13, 54).
+    const outpost: { x: number; y: number; z: number }[] = [];
+    for (let step = 1; step <= 51; step += 1) {
+      outpost.push({ x: 28, y: 64 - step, z: 105 - step });
+    }
+    walk(outpost);
+
+    const entries = lattice.queryCorridorEntries({
+      dim: DIM,
+      reference: { x: 28, y: 62, z: 103 },
+      minVerticalSpan: 10,
+      limit: 5,
+    });
+
+    // The outpost staircase is its own branch: its own entry, deep bottom and
+    // vertical extent, not dragged by the flat surface road.
+    expect(entries).toHaveLength(2);
+    expect(entries[0]?.entry).toEqual({ x: 28, y: 62, z: 103 });
+    expect(entries[0]?.bottom).toEqual({ x: 28, y: 13, z: 54 });
+    expect(entries[0]?.distance).toBe(0);
+    expect(entries[0]?.minY).toBe(13);
+    expect(entries[0]?.maxY).toBe(64);
+
+    // The old base stays a separate branch instead of fusing with the outpost.
+    expect(entries[1]?.entry.x).toBe(-15);
+    expect(entries[1]?.bottom).toEqual({ x: -15, y: 20, z: -30 });
+    expect(entries[1]?.minY).toBe(20);
+    expect(entries[1]?.maxY).toBe(88);
+    expect(entries[1]!.distance).toBeGreaterThan(entries[0]!.distance);
+
+    // Switchback staircase: two sloped runs joined by a one-bucket horizontal
+    // landing must remain one branch instead of splitting into half-shafts.
+    const switchback = new CorridorLattice();
+    let switchbackAt = 1_000;
+    const switchbackWalk = (position: { x: number; y: number; z: number }): void => {
+      switchbackAt += 100;
+      switchback.recordMeasuredTransition({
+        dim: DIM,
+        position,
+        observedAt: switchbackAt,
+        operationId: 'switchback',
+      });
+    };
+    for (const position of [
+      { x: 0, y: 76, z: 0 },
+      { x: 0, y: 74, z: 0 },
+      { x: 0, y: 72, z: 0 },
+      { x: 0, y: 70, z: 0 },
+      { x: 0, y: 68, z: 0 },
+      { x: 0, y: 66, z: 0 },
+      { x: 0, y: 66, z: 2 },
+      { x: 0, y: 64, z: 2 },
+      { x: 0, y: 62, z: 2 },
+    ]) {
+      switchbackWalk(position);
+    }
+    const switchbackEntries = switchback.queryCorridorEntries({
+      dim: DIM,
+      reference: { x: 0, y: 76, z: 0 },
+      minVerticalSpan: 10,
+      limit: 5,
+    });
+    expect(switchbackEntries).toHaveLength(1);
+    expect(switchbackEntries[0]?.minY).toBe(62);
+    expect(switchbackEntries[0]?.maxY).toBe(76);
+    expect(switchbackEntries[0]?.bottom).toEqual({ x: 0, y: 62, z: 2 });
   });
 
   it('resolves paths that expand more than the former 4,096-node budget', () => {

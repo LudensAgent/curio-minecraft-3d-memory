@@ -768,7 +768,16 @@ export class CorridorLattice {
     this.edgeCooldownUntil.set(key, this.now() + this.edgeCooldownMs);
   }
 
-  /** Read-only list of vertical shaft components reachable in this dimension. */
+  /**
+   * Read-only list of vertical shaft branches reachable in this dimension.
+   *
+   * Components are collected over the *sloped* subgraph only: a bucket is
+   * sloped when it participates in a measured edge with a vertical component.
+   * Flat horizontal roads and tunnels are excluded, so they can no longer fuse
+   * every shaft in a long-lived world into one giant connected blob. Horizontal
+   * edges between two sloped buckets are still traversed, which keeps the
+   * landings of a switchback staircase inside one branch.
+   */
   queryCorridorEntries(request: CorridorEntriesRequest): readonly CorridorEntryFact[] {
     assertNonEmptyString(request.dim, 'dim');
     assertIntegerPosition(request.reference, 'reference');
@@ -783,12 +792,33 @@ export class CorridorLattice {
 
     const cells = this.dims.get(request.dim);
     if (cells === undefined) return [];
+
+    const slopedCells = new Set<string>();
+    for (const cell of cells.values()) {
+      for (let direction = 0; direction < DIRECTION_COUNT; direction += 1) {
+        if ((cell.outMask & (1 << direction)) === 0) continue;
+        const offset = DIRECTION_OFFSETS[direction]!;
+        if (offset.dy === 0) continue;
+        const neighborKey = corridorBucketKey(
+          cell.dim,
+          cell.bx + offset.dx,
+          cell.by + offset.dy,
+          cell.bz + offset.dz,
+        );
+        if (!cells.has(neighborKey)) continue;
+        slopedCells.add(cell.key);
+        slopedCells.add(neighborKey);
+      }
+    }
+
     const reference = request.reference;
     const visited = new Set<string>();
     const facts: CorridorEntryFact[] = [];
-    for (const cell of cells.values()) {
-      if (visited.has(cell.key)) continue;
-      const component = this.collectComponent(cells, cell, visited);
+    for (const startKey of slopedCells) {
+      if (visited.has(startKey)) continue;
+      const start = cells.get(startKey);
+      if (start === undefined) continue;
+      const component = this.collectSlopedComponent(cells, slopedCells, start, visited);
       let minY = Number.POSITIVE_INFINITY;
       let maxY = Number.NEGATIVE_INFINITY;
       let hits = 0;
@@ -1440,8 +1470,14 @@ export class CorridorLattice {
     };
   }
 
-  private collectComponent(
+  /**
+   * Flood one branch over sloped buckets. Two sloped buckets are adjacent when
+   * either direction of a measured edge connects them, including flat edges
+   * that bridge two runs of the same staircase.
+   */
+  private collectSlopedComponent(
     cells: Map<string, CorridorCell>,
+    slopedCells: Set<string>,
     start: CorridorCell,
     visited: Set<string>,
   ): CorridorCell[] {
@@ -1459,8 +1495,9 @@ export class CorridorLattice {
           cell.by + offset.dy,
           cell.bz + offset.dz,
         );
+        if (!slopedCells.has(neighborKey) || visited.has(neighborKey)) continue;
         const neighbor = cells.get(neighborKey);
-        if (neighbor === undefined || visited.has(neighbor.key)) continue;
+        if (neighbor === undefined) continue;
         const outgoing = (cell.outMask & (1 << direction)) !== 0;
         const incoming = (neighbor.outMask & (1 << OPPOSITE_DIRECTION[direction]!)) !== 0;
         if (!outgoing && !incoming) continue;
