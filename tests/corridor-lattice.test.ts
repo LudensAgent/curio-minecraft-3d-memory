@@ -8,10 +8,12 @@ import Database from 'better-sqlite3';
 import {
   CORRIDOR_FLAG_DOORWAY,
   CorridorLattice,
+  DEFAULT_CORRIDOR_MAX_NODES,
   VoxelMap,
   corridorBucketKey,
   createCorridorLattice,
 } from '../src/index.js';
+import { MAX_CORRIDOR_RELAY_RETRIES } from '../src/navigation/corridor-lattice.js';
 import type { BlockState, Observation } from '../src/index.js';
 import { openSpatialSession } from '../dist/storage/sqlite/index.js';
 
@@ -570,6 +572,252 @@ describe('corridor lattice SQLite persistence', () => {
     } finally {
       await reopenedAgain.close();
     }
+  });
+});
+
+describe('corridor relay standable recovery, retries and reachable prefixes', () => {
+  it('recovers a staircase waypoint one block below the measured anchor from observed floor support', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const stair = { x: 2, y: 64, z: 0 };
+    const c = { x: 2, y: 64, z: 2 };
+
+    // The staircase bucket stored its anchor one block above the real tread:
+    // body cells y-1 and y are air, the solid support sits at y-2.
+    observe(map, AIR, { x: 2, y: 63, z: 0 }, 100);
+    observe(map, AIR, { x: 2, y: 64, z: 0 }, 110);
+    observe(map, STONE, { x: 2, y: 62, z: 0 }, 120);
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'stairs' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: stair, observedAt: 1_100, operationId: 'stairs' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: c, observedAt: 1_200, operationId: 'stairs' });
+
+    const plan = lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c });
+    expect(plan).not.toBeNull();
+    expect(plan?.waypoints).toEqual([
+      { x: 0, y: 64, z: 0 },
+      { x: 2, y: 63, z: 0 },
+      { x: 2, y: 64, z: 2 },
+    ]);
+    // Recovery never rewrites the measured anchor.
+    expect(lattice.cell(DIM, 1, 32, 0)?.anchor).toEqual({ x: 2, y: 64, z: 0 });
+  });
+
+  it('does not recover a staircase waypoint when the tread support was never observed', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const stair = { x: 2, y: 64, z: 0 };
+    const c = { x: 2, y: 64, z: 2 };
+
+    observe(map, AIR, { x: 2, y: 63, z: 0 }, 100);
+    observe(map, AIR, { x: 2, y: 64, z: 0 }, 110);
+    // y-2 is deliberately left unobserved: it may not be assumed solid.
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'stairs' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: stair, observedAt: 1_100, operationId: 'stairs' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: c, observedAt: 1_200, operationId: 'stairs' });
+
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c })).toBeNull();
+  });
+
+  it('recovers an adjacent standable cell inside the blocked waypoint bucket', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: -2, y: 64, z: 0 };
+    const blocked = { x: 0, y: 64, z: 0 };
+    const c = { x: 0, y: 64, z: 2 };
+
+    // The measured anchor is buried in stone; the neighbouring cell of the same
+    // 2x2x2 bucket has an observed solid floor and a clear body.
+    observe(map, STONE, { x: 0, y: 64, z: 0 }, 100);
+    observe(map, AIR, { x: 1, y: 64, z: 0 }, 110);
+    observe(map, AIR, { x: 1, y: 65, z: 0 }, 120);
+    observe(map, STONE, { x: 1, y: 63, z: 0 }, 130);
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'bucket' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: blocked, observedAt: 1_100, operationId: 'bucket' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: c, observedAt: 1_200, operationId: 'bucket' });
+
+    const plan = lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c });
+    expect(plan).not.toBeNull();
+    expect(plan?.waypoints).toEqual([
+      { x: -2, y: 64, z: 0 },
+      { x: 1, y: 64, z: 0 },
+      { x: 0, y: 64, z: 2 },
+    ]);
+    expect(lattice.cell(DIM, 0, 32, 0)?.anchor).toEqual({ x: 0, y: 64, z: 0 });
+  });
+
+  it('cools multiple blocked layers before resolving a clear bypass', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const b1 = { x: 2, y: 64, z: 0 };
+    const c1 = { x: 2, y: 64, z: 2 };
+    const g = { x: 4, y: 64, z: 2 };
+    const b2 = { x: 0, y: 64, z: 2 };
+    // Third route detours north of the two blocked corner buckets.
+    const s1 = { x: 0, y: 64, z: -2 };
+    const s2 = { x: 2, y: 64, z: -2 };
+    const s3 = { x: 4, y: 64, z: -2 };
+    const s4 = { x: 4, y: 64, z: 0 };
+
+    observe(map, STONE, b1, 100);
+    observe(map, STONE, b2, 110);
+
+    let at = 1_000;
+    const walk = (positions: { x: number; y: number; z: number }[]): void => {
+      for (const position of positions) {
+        at += 100;
+        lattice.recordMeasuredTransition({
+          dim: DIM,
+          position,
+          observedAt: at,
+          operationId: `route-${at}`,
+        });
+      }
+      at += 10_000;
+    };
+    walk([a, b1, c1, g]);
+    walk([a, b2, c1, g]);
+    walk([a, s1, s2, s3, s4, g]);
+
+    const plan = lattice.resolveCorridorRelays({ dim: DIM, from: a, to: g });
+    expect(plan).not.toBeNull();
+    const points = plan?.waypoints.map((point) => `${point.x},${point.y},${point.z}`) ?? [];
+    expect(points).not.toContain('2,64,0');
+    expect(points).not.toContain('0,64,2');
+    expect(points).toContain('0,64,-2');
+    expect(MAX_CORRIDOR_RELAY_RETRIES).toBe(4);
+  });
+
+  it('returns the reachable prefix of a single shaft with a mid-shaft obstruction', () => {
+    const cases: { name: string; blockedY: number; expectPrefix: boolean }[] = [
+      { name: 'mid-shaft block keeps the clear prefix', blockedY: 68, expectPrefix: true },
+      { name: 'block at the first waypoint returns null', blockedY: 80, expectPrefix: false },
+      { name: 'block at the second waypoint returns null', blockedY: 74, expectPrefix: false },
+    ];
+    for (const testCase of cases) {
+      const map = new VoxelMap(WORLD);
+      const lattice = new CorridorLattice();
+      lattice.attachVoxelMap(map);
+      observe(map, STONE, { x: 0, y: testCase.blockedY, z: 0 }, 100);
+
+      let at = 1_000;
+      for (let y = 80; y >= 60; y -= 2) {
+        lattice.recordMeasuredTransition({
+          dim: DIM,
+          position: { x: 0, y, z: 0 },
+          observedAt: at,
+          operationId: 'shaft',
+          bidirectional: true,
+        });
+        at += 100;
+      }
+
+      const plan = lattice.resolveCorridorRelays({
+        dim: DIM,
+        from: { x: 0, y: 80, z: 0 },
+        to: { x: 0, y: 60, z: 0 },
+      });
+      if (!testCase.expectPrefix) {
+        expect(plan, testCase.name).toBeNull();
+        continue;
+      }
+      expect(plan, testCase.name).not.toBeNull();
+      expect(plan?.waypoints.map((point) => `${point.x},${point.y},${point.z}`), testCase.name)
+        .toEqual(['0,80,0', '0,74,0']);
+      expect(plan?.totalHops, testCase.name).toBe(3);
+      expect(plan?.bucketKeys, testCase.name).toHaveLength(4);
+      expect(plan?.bucketKeys[0], testCase.name).toBe(`${DIM}|0,40,0`);
+      expect(plan?.bucketKeys.at(-1), testCase.name).toBe(`${DIM}|0,37,0`);
+    }
+  });
+});
+
+describe('corridor entries in merged components and A* node budget', () => {
+  it('picks the nearest access point in a merged hill-and-shaft component', () => {
+    const lattice = new CorridorLattice();
+    let at = 1_000;
+    let recorded = 0;
+    const walk = (position: { x: number; y: number; z: number }): void => {
+      at += 100;
+      lattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: 'merged' });
+      recorded += 1;
+    };
+    for (let y = -60; y <= 60; y += 2) walk({ x: 0, y, z: 0 });
+    for (let x = 2; x <= 30; x += 2) walk({ x, y: 60, z: 0 });
+    for (let y = 62; y <= 112; y += 2) walk({ x: 30, y, z: 0 });
+
+    const entries = lattice.queryCorridorEntries({
+      dim: DIM,
+      reference: { x: 0, y: 50, z: 0 },
+      minVerticalSpan: 10,
+      limit: 5,
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.entry).toEqual({ x: 0, y: 50, z: 0 });
+    expect(entries[0]?.bottom).toEqual({ x: 0, y: -60, z: 0 });
+    expect(entries[0]?.distance).toBe(0);
+    expect(entries[0]?.minY).toBe(-60);
+    expect(entries[0]?.maxY).toBe(112);
+    expect(entries[0]?.hits).toBe(recorded);
+  });
+
+  it('resolves paths that expand more than the former 4,096-node budget', () => {
+    expect(DEFAULT_CORRIDOR_MAX_NODES).toBe(16_384);
+
+    const lattice = new CorridorLattice();
+    const points: { x: number; y: number; z: number }[] = [{ x: 0, y: 64, z: 0 }];
+    const target = 4_200;
+    const directions = [
+      [1, 0],
+      [0, 1],
+      [-1, 0],
+      [0, -1],
+    ] as const;
+    let x = 0;
+    let z = 0;
+    let direction = 0;
+    let runLength = 1;
+    while (points.length < target) {
+      for (let repeat = 0; repeat < 2 && points.length < target; repeat += 1) {
+        const [dx, dz] = directions[direction % 4]!;
+        for (let step = 0; step < runLength && points.length < target; step += 1) {
+          x += dx * 2;
+          z += dz * 2;
+          points.push({ x, y: 64, z });
+        }
+        direction += 1;
+      }
+      runLength += 1;
+    }
+
+    let at = 1_000;
+    for (const point of points) {
+      lattice.recordMeasuredTransition({ dim: DIM, position: point, observedAt: at, operationId: 'spiral' });
+      at += 100;
+    }
+
+    const plan = lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: points[0]!,
+      to: points[points.length - 1]!,
+      maxHops: points.length,
+    });
+    expect(plan).not.toBeNull();
+    expect(plan?.totalHops).toBe(points.length - 1);
+    expect(plan?.bucketKeys).toHaveLength(points.length);
   });
 });
 

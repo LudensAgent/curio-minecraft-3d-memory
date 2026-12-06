@@ -35,7 +35,10 @@ export const DEFAULT_CORRIDOR_MAX_SPACING_METERS = 14;
 export const DEFAULT_CORRIDOR_MAX_HOPS = 256;
 
 /** Default directed A* node-expansion bound. */
-export const DEFAULT_CORRIDOR_MAX_NODES = 4_096;
+export const DEFAULT_CORRIDOR_MAX_NODES = 16_384;
+
+/** Maximum number of edge-cooling retries after a blocked relay waypoint. */
+export const MAX_CORRIDOR_RELAY_RETRIES = 4;
 
 /** Maximum elapsed time between two grounded stances for continuity. */
 export const CORRIDOR_CONTINUITY_MAX_GAP_MS = 4_000;
@@ -336,6 +339,23 @@ function distance3(a: Vec3Like, b: Vec3Like): number {
 
 function horizontalDistance(a: Vec3Like, b: Vec3Like): number {
   return Math.hypot(a.x - b.x, a.z - b.z);
+}
+
+/**
+ * Deterministic "closer to the reference" test for a vertical shaft entry:
+ * nearest in 3D wins, then the upper opening on an equidistant tie, then the
+ * smaller horizontal offset, then the smaller `x` and `z`.
+ */
+function closerEntry(reference: Vec3Like, candidate: Vec3Like, current: Vec3Like): boolean {
+  const candidateDistance = distance3(reference, candidate);
+  const currentDistance = distance3(reference, current);
+  if (candidateDistance !== currentDistance) return candidateDistance < currentDistance;
+  if (candidate.y !== current.y) return candidate.y > current.y;
+  const candidateHorizontal = horizontalDistance(reference, candidate);
+  const currentHorizontal = horizontalDistance(reference, current);
+  if (candidateHorizontal !== currentHorizontal) return candidateHorizontal < currentHorizontal;
+  if (candidate.x !== current.x) return candidate.x < current.x;
+  return candidate.z < current.z;
 }
 
 function edgeKey(fromKey: string, direction: number): string {
@@ -655,23 +675,39 @@ export class CorridorLattice {
     if (goal === null) return null;
 
     let attempt = 0;
+    // The first attempt's clear prefix stays valid even if later retries cool
+    // edges until no full path remains.
+    let reachablePrefix: { waypoints: Vec3Like[]; bucketKeys: string[] } | null = null;
     for (;;) {
       const path = this.searchPath(dim, start.key, goal.key, maxHops);
-      if (path === null) return null;
+      if (path === null) return this.relayPlanFromPrefix(reachablePrefix);
       const thinned = this.thinPath(path, maxSpacingMeters);
-      const blocked = thinned.filter((cell) => this.isWaypointBlocked(dim, cell));
-      if (blocked.length === 0) {
+      const resolved = thinned.map((cell) => this.resolveStandableWaypoint(dim, cell));
+      const firstBlockedIndex = resolved.findIndex((waypoint) => waypoint === null);
+      if (firstBlockedIndex === -1) {
         return {
-          waypoints: thinned.map((cell) => clonePoint(cell.anchor)),
+          waypoints: resolved.filter((waypoint): waypoint is Vec3Like => waypoint !== null),
           bucketKeys: path.map((cell) => cell.key),
           totalHops: path.length - 1,
           source: 'corridor_lattice',
         };
       }
-      // One controlled retry: cool the segment that the resident voxels reject.
-      if (attempt >= 1) return null;
+      if (attempt === 0 && firstBlockedIndex >= 2) {
+        const lastClearCell = thinned[firstBlockedIndex - 1]!;
+        const lastClearIndex = path.indexOf(lastClearCell);
+        const prefixWaypoints = resolved
+          .slice(0, firstBlockedIndex)
+          .filter((waypoint): waypoint is Vec3Like => waypoint !== null);
+        const prefixBucketKeys = path.slice(0, lastClearIndex + 1).map((cell) => cell.key);
+        if (prefixWaypoints.length >= 2 && prefixBucketKeys.length >= 2) {
+          reachablePrefix = { waypoints: prefixWaypoints, bucketKeys: prefixBucketKeys };
+        }
+      }
+      if (attempt >= MAX_CORRIDOR_RELAY_RETRIES) return this.relayPlanFromPrefix(reachablePrefix);
       const until = this.now() + this.edgeCooldownMs;
-      for (const cell of blocked) this.coolIncidentEdges(dim, cell.key, until);
+      for (let index = 0; index < thinned.length; index += 1) {
+        if (resolved[index] === null) this.coolIncidentEdges(dim, thinned[index]!.key, until);
+      }
       attempt += 1;
     }
   }
@@ -738,12 +774,7 @@ export class CorridorLattice {
         if (member.anchor.y < minY) minY = member.anchor.y;
         if (member.anchor.y > maxY) maxY = member.anchor.y;
         hits += member.hits;
-        if (
-          entry === null
-          || member.anchor.y > entry.anchor.y
-          || (member.anchor.y === entry.anchor.y
-            && horizontalDistance(reference, member.anchor) < horizontalDistance(reference, entry.anchor))
-        ) {
+        if (entry === null || closerEntry(reference, member.anchor, entry.anchor)) {
           entry = member;
         }
         if (
@@ -1281,6 +1312,80 @@ export class CorridorLattice {
     // A resident floor that is now air or fluid cannot support the stance.
     const floorName = this.voxelBlockName(dim, x, y - 1, z);
     return floorName !== null && (isAirBlockName(floorName) || isFluidBlockName(floorName));
+  }
+
+  /**
+   * Resolve a strictly observed standable position for one thinned waypoint.
+   * The measured anchor is never mutated: staircase buckets regularly store the
+   * stance one block above the solid tread, so a blocked anchor is recovered by
+   * lowering it one block or by trying the other cells of its own 2×2×2 bucket.
+   * A fallback is accepted only when its feet, head and floor support are all
+   * explicitly observed; unknown cells never qualify.
+   */
+  private resolveStandableWaypoint(dim: string, cell: CorridorCell): Vec3Like | null {
+    if (this.voxelMap === null) return clonePoint(cell.anchor);
+    if (!this.isWaypointBlocked(dim, cell)) return clonePoint(cell.anchor);
+
+    const stairTread = { x: cell.anchor.x, y: cell.anchor.y - 1, z: cell.anchor.z };
+    const candidates: Vec3Like[] = [stairTread];
+    for (let dx = 0; dx <= 1; dx += 1) {
+      for (let dy = 0; dy <= 1; dy += 1) {
+        for (let dz = 0; dz <= 1; dz += 1) {
+          candidates.push({
+            x: cell.bx * CORRIDOR_BUCKET_SIZE + dx,
+            y: cell.by * CORRIDOR_BUCKET_SIZE + dy,
+            z: cell.bz * CORRIDOR_BUCKET_SIZE + dz,
+          });
+        }
+      }
+    }
+
+    const seen = new Set<string>();
+    let best: Vec3Like | null = null;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let bestIsStairTread = false;
+    for (const candidate of candidates) {
+      const key = `${candidate.x},${candidate.y},${candidate.z}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!this.isObservedStandable(dim, candidate)) continue;
+      const distance = distance3(cell.anchor, candidate);
+      const isStairTread = candidate === stairTread;
+      if (
+        best === null
+        || distance < bestDistance
+        || (distance === bestDistance && isStairTread && !bestIsStairTread)
+        || (distance === bestDistance
+          && isStairTread === bestIsStairTread
+          && (candidate.x - best.x || candidate.y - best.y || candidate.z - best.z) < 0)
+      ) {
+        best = candidate;
+        bestDistance = distance;
+        bestIsStairTread = isStairTread;
+      }
+    }
+    return best === null ? null : clonePoint(best);
+  }
+
+  private isObservedStandable(dim: string, position: Vec3Like): boolean {
+    const feet = this.voxelBlockName(dim, position.x, position.y, position.z);
+    if (feet === null || isBlockingBlockName(feet)) return false;
+    const head = this.voxelBlockName(dim, position.x, position.y + 1, position.z);
+    if (head === null || isBlockingBlockName(head)) return false;
+    const floor = this.voxelBlockName(dim, position.x, position.y - 1, position.z);
+    return floor !== null && !isAirBlockName(floor) && !isFluidBlockName(floor);
+  }
+
+  private relayPlanFromPrefix(
+    prefix: { waypoints: Vec3Like[]; bucketKeys: string[] } | null,
+  ): CorridorRelayPlan | null {
+    if (prefix === null) return null;
+    return {
+      waypoints: prefix.waypoints.map((point) => clonePoint(point)),
+      bucketKeys: prefix.bucketKeys,
+      totalHops: prefix.bucketKeys.length - 1,
+      source: 'corridor_lattice',
+    };
   }
 
   private collectComponent(
