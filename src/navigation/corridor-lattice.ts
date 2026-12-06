@@ -35,7 +35,10 @@ export const DEFAULT_CORRIDOR_MAX_SPACING_METERS = 14;
 export const DEFAULT_CORRIDOR_MAX_HOPS = 256;
 
 /** Default directed A* node-expansion bound. */
-export const DEFAULT_CORRIDOR_MAX_NODES = 4_096;
+export const DEFAULT_CORRIDOR_MAX_NODES = 16_384;
+
+/** Maximum number of edge-cooling retries after a blocked relay waypoint. */
+export const MAX_CORRIDOR_RELAY_RETRIES = 4;
 
 /** Maximum elapsed time between two grounded stances for continuity. */
 export const CORRIDOR_CONTINUITY_MAX_GAP_MS = 4_000;
@@ -189,6 +192,12 @@ export interface CorridorRelayRequest {
   readonly to: Vec3Like;
   readonly maxSpacingMeters?: number;
   readonly maxHops?: number;
+  /**
+   * When true, non-lava fluid cells (`water`, `bubble_column`) do not block
+   * relay waypoints and may support vertical rises. Defaults to `false` so dry
+   * walking routes avoid flooded corridor buckets.
+   */
+  readonly allowFluid?: boolean;
 }
 
 export interface CorridorBlockedRequest {
@@ -338,6 +347,23 @@ function horizontalDistance(a: Vec3Like, b: Vec3Like): number {
   return Math.hypot(a.x - b.x, a.z - b.z);
 }
 
+/**
+ * Deterministic "closer to the reference" test for a vertical shaft entry:
+ * nearest in 3D wins, then the upper opening on an equidistant tie, then the
+ * smaller horizontal offset, then the smaller `x` and `z`.
+ */
+function closerEntry(reference: Vec3Like, candidate: Vec3Like, current: Vec3Like): boolean {
+  const candidateDistance = distance3(reference, candidate);
+  const currentDistance = distance3(reference, current);
+  if (candidateDistance !== currentDistance) return candidateDistance < currentDistance;
+  if (candidate.y !== current.y) return candidate.y > current.y;
+  const candidateHorizontal = horizontalDistance(reference, candidate);
+  const currentHorizontal = horizontalDistance(reference, current);
+  if (candidateHorizontal !== currentHorizontal) return candidateHorizontal < currentHorizontal;
+  if (candidate.x !== current.x) return candidate.x < current.x;
+  return candidate.z < current.z;
+}
+
 function edgeKey(fromKey: string, direction: number): string {
   return `${fromKey}#${direction}`;
 }
@@ -357,14 +383,69 @@ function isFluidBlockName(name: string): boolean {
   return bare === 'water' || bare === 'lava' || bare === 'bubble_column';
 }
 
+function isLavaBlockName(name: string): boolean {
+  return bareBlockName(name) === 'lava';
+}
+
 function isDoorwayBlockName(name: string): boolean {
   const bare = bareBlockName(name);
   return bare.endsWith('_door') || bare.endsWith('_fence_gate') || bare.endsWith('_trapdoor');
 }
 
-/** A non-door, non-air, non-fluid block that blocks a body cell. */
+/** Non-solid fixtures commonly placed inside mine corridors that never block movement. */
+const PASSABLE_FIXTURE_BLOCK_NAMES: ReadonlySet<string> = new Set([
+  'torch',
+  'wall_torch',
+  'soul_torch',
+  'soul_wall_torch',
+  'redstone_torch',
+  'redstone_wall_torch',
+]);
+
+function isPassableFixtureBlockName(name: string): boolean {
+  return PASSABLE_FIXTURE_BLOCK_NAMES.has(bareBlockName(name));
+}
+
+/** A non-door, non-air, non-fluid, non-fixture block that blocks a body cell. */
 function isBlockingBlockName(name: string): boolean {
-  return !isAirBlockName(name) && !isFluidBlockName(name) && !isDoorwayBlockName(name);
+  return !isAirBlockName(name)
+    && !isFluidBlockName(name)
+    && !isDoorwayBlockName(name)
+    && !isPassableFixtureBlockName(name);
+}
+
+function isBodyBlocked(name: string, allowFluid: boolean): boolean {
+  if (isBlockingBlockName(name) || isLavaBlockName(name)) return true;
+  return !allowFluid && isFluidBlockName(name);
+}
+
+function isFloorUnsupported(name: string, allowFluid: boolean): boolean {
+  if (isAirBlockName(name) || isLavaBlockName(name) || isPassableFixtureBlockName(name)) return true;
+  return !allowFluid && isFluidBlockName(name);
+}
+
+/** Dry climbable blocks that make an otherwise vertical rise traversable. */
+const DRY_CLIMBABLE_BLOCK_NAMES: ReadonlySet<string> = new Set([
+  'ladder',
+  'vine',
+  'weeping_vines',
+  'weeping_vines_plant',
+  'twisting_vines',
+  'twisting_vines_plant',
+  'cave_vines',
+  'cave_vines_plant',
+  'scaffolding',
+]);
+
+/** Buoyant fluid blocks that support a vertical rise only when fluid traversal is allowed. */
+const BUOYANT_CLIMBABLE_BLOCK_NAMES: ReadonlySet<string> = new Set([
+  'water',
+  'bubble_column',
+]);
+
+function isClimbableBlockName(name: string, allowFluid: boolean): boolean {
+  const bare = bareBlockName(name);
+  return DRY_CLIMBABLE_BLOCK_NAMES.has(bare) || (allowFluid && BUOYANT_CLIMBABLE_BLOCK_NAMES.has(bare));
 }
 
 /** Create an empty measured corridor lattice. */
@@ -485,7 +566,12 @@ export class CorridorLattice {
     if (updated || created) this.touch(cell);
 
     let edgeAdded = false;
-    if (previous !== undefined && !continuityRejected && previous.bucketKey !== key) {
+    if (
+      previous !== undefined
+      && !continuityRejected
+      && previous.bucketKey !== key
+      && !this.isImpossibleUpwardStep(dim, previous.position, position)
+    ) {
       edgeAdded = this.addDirectedEdge(dim, previous.bucketKey, cell);
       if (input.bidirectional === true && Math.abs(position.y - previous.position.y) <= 1) {
         const previousCell = this.cellByKey(previous.bucketKey);
@@ -648,6 +734,7 @@ export class CorridorLattice {
       throw new Error(`maxHops must be a positive safe integer: ${String(maxHops)}`);
     }
 
+    const allowFluid = request.allowFluid ?? false;
     const dim = request.dim;
     const start = this.findStartCell(dim, request.from);
     if (start === null) return null;
@@ -655,23 +742,47 @@ export class CorridorLattice {
     if (goal === null) return null;
 
     let attempt = 0;
+    // The first attempt's clear prefix stays valid even if later retries cool
+    // edges until no full path remains.
+    let reachablePrefix: { waypoints: Vec3Like[]; bucketKeys: string[] } | null = null;
     for (;;) {
-      const path = this.searchPath(dim, start.key, goal.key, maxHops);
-      if (path === null) return null;
-      const thinned = this.thinPath(path, maxSpacingMeters);
-      const blocked = thinned.filter((cell) => this.isWaypointBlocked(dim, cell));
-      if (blocked.length === 0) {
+      const path = this.searchPath(dim, start.key, goal.key, maxHops, allowFluid);
+      if (path === null) return this.relayPlanFromPrefix(reachablePrefix);
+      const resolvedByKey = new Map<string, Vec3Like | null>();
+      let firstBlockedPathIndex = -1;
+      for (let index = 0; index < path.length; index += 1) {
+        const cell = path[index]!;
+        const resolved = this.resolveStandableWaypoint(dim, cell, allowFluid);
+        resolvedByKey.set(cell.key, resolved);
+        if (resolved === null && firstBlockedPathIndex === -1) {
+          firstBlockedPathIndex = index;
+        }
+      }
+      if (firstBlockedPathIndex === -1) {
+        const thinned = this.thinPath(path, maxSpacingMeters);
         return {
-          waypoints: thinned.map((cell) => clonePoint(cell.anchor)),
+          waypoints: thinned.map((cell) => resolvedByKey.get(cell.key)!),
           bucketKeys: path.map((cell) => cell.key),
           totalHops: path.length - 1,
           source: 'corridor_lattice',
         };
       }
-      // One controlled retry: cool the segment that the resident voxels reject.
-      if (attempt >= 1) return null;
+      if (attempt === 0 && firstBlockedPathIndex >= 2) {
+        const clearPath = path.slice(0, firstBlockedPathIndex);
+        const thinnedPrefix = this.thinPath(clearPath, maxSpacingMeters);
+        const prefixWaypoints = thinnedPrefix
+          .map((cell) => resolvedByKey.get(cell.key))
+          .filter((waypoint): waypoint is Vec3Like => waypoint !== null);
+        const prefixBucketKeys = clearPath.map((cell) => cell.key);
+        if (prefixWaypoints.length >= 2 && prefixBucketKeys.length >= 2) {
+          reachablePrefix = { waypoints: prefixWaypoints, bucketKeys: prefixBucketKeys };
+        }
+      }
+      if (attempt >= MAX_CORRIDOR_RELAY_RETRIES) return this.relayPlanFromPrefix(reachablePrefix);
       const until = this.now() + this.edgeCooldownMs;
-      for (const cell of blocked) this.coolIncidentEdges(dim, cell.key, until);
+      for (const cell of path) {
+        if (resolvedByKey.get(cell.key) === null) this.coolIncidentEdges(dim, cell.key, until);
+      }
       attempt += 1;
     }
   }
@@ -738,12 +849,7 @@ export class CorridorLattice {
         if (member.anchor.y < minY) minY = member.anchor.y;
         if (member.anchor.y > maxY) maxY = member.anchor.y;
         hits += member.hits;
-        if (
-          entry === null
-          || member.anchor.y > entry.anchor.y
-          || (member.anchor.y === entry.anchor.y
-            && horizontalDistance(reference, member.anchor) < horizontalDistance(reference, entry.anchor))
-        ) {
+        if (entry === null || closerEntry(reference, member.anchor, entry.anchor)) {
           entry = member;
         }
         if (
@@ -1011,34 +1117,77 @@ export class CorridorLattice {
     return view.observed ? view.evidence.observation.state.name : null;
   }
 
+  /** True when a ladder, vine, scaffolding (or buoyant block if fluid is allowed) supports a climb. */
+  private hasClimbableAt(dim: string, pos: Vec3Like, allowFluid: boolean): boolean {
+    const feet = this.voxelBlockName(dim, pos.x, pos.y, pos.z);
+    if (feet !== null && isClimbableBlockName(feet, allowFluid)) return true;
+    const head = this.voxelBlockName(dim, pos.x, pos.y + 1, pos.z);
+    return head !== null && isClimbableBlockName(head, allowFluid);
+  }
+
+  /**
+   * Detect a measured rise that no walk can perform: a pure vertical climb or a
+   * slope steeper than 1:1. Using Manhattan horizontal span (`|dx| + |dz|`)
+   * preserves normal 1:1 L-corner staircases (e.g. `dx=±1, dz=±1, dy=+2`) while
+   * still rejecting pillar-ups and steeper-than-1:1 cliffs. Without an attached
+   * `VoxelMap` there is no observation to contradict the measurement, and an
+   * observed climbable block (or water column when `allowFluid` is true)
+   * legitimises the climb.
+   */
+  private isImpossibleUpwardStep(
+    dim: string,
+    from: Vec3Like,
+    to: Vec3Like,
+    allowFluid = true,
+  ): boolean {
+    const dy = to.y - from.y;
+    if (dy <= 0) return false;
+    const dhManhattan = Math.abs(to.x - from.x) + Math.abs(to.z - from.z);
+    if (dhManhattan > 0 && dy <= dhManhattan) return false;
+    if (this.voxelMap === null) return false;
+    return !this.hasClimbableAt(dim, from, allowFluid) && !this.hasClimbableAt(dim, to, allowFluid);
+  }
+
   private applyVoxelChange(dim: string, pos: Vec3Like, kind: 'inserted' | 'changed' | 'restored', until: number): void {
     const key = bucketKeyForPosition(dim, pos);
     const name = this.voxelBlockName(dim, pos.x, pos.y, pos.z);
-    if (name !== null && isDoorwayBlockName(name)) {
+    if (name === null) return;
+    if (isDoorwayBlockName(name)) {
       this.raiseDoorwayFlag(dim, key);
       return;
     }
-    const lostSupport = name !== null && (isAirBlockName(name) || isFluidBlockName(name));
-    const becameBlocking = name !== null && isBlockingBlockName(name);
-    if (kind === 'changed') {
-      this.coolIncidentEdges(dim, key, until);
-      if (lostSupport) {
-        const above = bucketKeyForPosition(dim, { x: pos.x, y: pos.y + 1, z: pos.z });
-        if (above !== key) this.coolIncidentEdges(dim, above, until);
-      }
-      if (becameBlocking) {
-        // A solid block placed at an even y occupies the head cell of a stance at y - 1 (by - 1).
-        const below = bucketKeyForPosition(dim, { x: pos.x, y: pos.y - 1, z: pos.z });
-        if (below !== key) this.coolIncidentEdges(dim, below, until);
-      }
-      return;
-    }
-    // A newly observed solid block can only invalidate; newly observed air or
-    // fluid is not evidence that support was lost.
-    if (becameBlocking) {
+    if (isBlockingBlockName(name)) {
+      // A newly placed or observed solid block can obstruct feet in `key` or
+      // head height for a stance at y - 1 (possibly in bucket `by - 1`).
       this.coolIncidentEdges(dim, key, until);
       const below = bucketKeyForPosition(dim, { x: pos.x, y: pos.y - 1, z: pos.z });
       if (below !== key) this.coolIncidentEdges(dim, below, until);
+      return;
+    }
+    if (kind !== 'changed') return;
+    if (isFluidBlockName(name)) {
+      // Newly flowing fluid can flood `key`/`below` and remove dry floor support for `above`.
+      this.coolIncidentEdges(dim, key, until);
+      const below = bucketKeyForPosition(dim, { x: pos.x, y: pos.y - 1, z: pos.z });
+      if (below !== key) this.coolIncidentEdges(dim, below, until);
+      const above = bucketKeyForPosition(dim, { x: pos.x, y: pos.y + 1, z: pos.z });
+      if (above !== key) this.coolIncidentEdges(dim, above, until);
+      return;
+    }
+    if (isAirBlockName(name)) {
+      // Mining a block to air only breaks walkability when it removes the floor
+      // directly beneath a resident bucket's measured anchor. Clearing wall or
+      // headroom obstructions must not lock the corridor for 60s.
+      const supportedKey = bucketKeyForPosition(dim, { x: pos.x, y: pos.y + 1, z: pos.z });
+      const supportedCell = this.dims.get(dim)?.get(supportedKey);
+      if (
+        supportedCell !== undefined
+        && supportedCell.anchor.x === pos.x
+        && supportedCell.anchor.z === pos.z
+        && supportedCell.anchor.y === pos.y + 1
+      ) {
+        this.coolIncidentEdges(dim, supportedKey, until);
+      }
     }
   }
 
@@ -1137,7 +1286,13 @@ export class CorridorLattice {
     return false;
   }
 
-  private searchPath(dim: string, startKey: string, goalKey: string, maxHops: number): CorridorCell[] | null {
+  private searchPath(
+    dim: string,
+    startKey: string,
+    goalKey: string,
+    maxHops: number,
+    allowFluid: boolean,
+  ): CorridorCell[] | null {
     if (startKey === goalKey) {
       const start = this.cellByKey(startKey);
       return start === undefined ? null : [start];
@@ -1184,6 +1339,8 @@ export class CorridorLattice {
         if (neighbor === undefined) continue;
         const suspension = this.edgeCooldownUntil.get(edgeKey(cell.key, direction));
         if (suspension !== undefined && suspension > now) continue;
+        // A poisoned historical edge (pillar-up or bucket-anchor shift) is not walkable.
+        if (this.isImpossibleUpwardStep(dim, cell.anchor, neighbor.anchor, allowFluid)) continue;
 
         const stepCost = distance3(cell.anchor, neighbor.anchor)
           * this.hotFactor(neighbor.hits)
@@ -1271,16 +1428,91 @@ export class CorridorLattice {
     return Math.acos(Math.max(-1, Math.min(1, cosine)));
   }
 
-  private isWaypointBlocked(dim: string, cell: CorridorCell): boolean {
+  private isWaypointBlocked(dim: string, cell: CorridorCell, allowFluid: boolean): boolean {
     if (this.voxelMap === null) return false;
     const { x, y, z } = cell.anchor;
     for (const bodyY of [y, y + 1]) {
       const name = this.voxelBlockName(dim, x, bodyY, z);
-      if (name !== null && isBlockingBlockName(name)) return true;
+      if (name !== null && isBodyBlocked(name, allowFluid)) return true;
     }
-    // A resident floor that is now air or fluid cannot support the stance.
+    // A resident floor that is now air, fixture, lava, or (on dry routes) fluid
+    // cannot support the stance.
     const floorName = this.voxelBlockName(dim, x, y - 1, z);
-    return floorName !== null && (isAirBlockName(floorName) || isFluidBlockName(floorName));
+    return floorName !== null && isFloorUnsupported(floorName, allowFluid);
+  }
+
+  /**
+   * Resolve a strictly observed standable position for one corridor cell.
+   * The measured anchor is never mutated: staircase buckets regularly store the
+   * stance one block above the solid tread, so a blocked anchor is recovered by
+   * lowering it one block or by trying the other cells of its own 2×2×2 bucket.
+   * A fallback is accepted only when its feet, head and floor support are all
+   * explicitly observed; unknown cells never qualify.
+   */
+  private resolveStandableWaypoint(dim: string, cell: CorridorCell, allowFluid: boolean): Vec3Like | null {
+    if (this.voxelMap === null) return clonePoint(cell.anchor);
+    if (!this.isWaypointBlocked(dim, cell, allowFluid)) return clonePoint(cell.anchor);
+
+    const stairTread = { x: cell.anchor.x, y: cell.anchor.y - 1, z: cell.anchor.z };
+    const candidates: Vec3Like[] = [stairTread];
+    for (let dx = 0; dx <= 1; dx += 1) {
+      for (let dy = 0; dy <= 1; dy += 1) {
+        for (let dz = 0; dz <= 1; dz += 1) {
+          candidates.push({
+            x: cell.bx * CORRIDOR_BUCKET_SIZE + dx,
+            y: cell.by * CORRIDOR_BUCKET_SIZE + dy,
+            z: cell.bz * CORRIDOR_BUCKET_SIZE + dz,
+          });
+        }
+      }
+    }
+
+    const seen = new Set<string>();
+    let best: Vec3Like | null = null;
+    let bestDistance = Number.POSITIVE_INFINITY;
+    let bestIsStairTread = false;
+    for (const candidate of candidates) {
+      const key = `${candidate.x},${candidate.y},${candidate.z}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (!this.isObservedStandable(dim, candidate, allowFluid)) continue;
+      const distance = distance3(cell.anchor, candidate);
+      const isStairTread = candidate === stairTread;
+      if (
+        best === null
+        || distance < bestDistance
+        || (distance === bestDistance && isStairTread && !bestIsStairTread)
+        || (distance === bestDistance
+          && isStairTread === bestIsStairTread
+          && (candidate.x - best.x || candidate.y - best.y || candidate.z - best.z) < 0)
+      ) {
+        best = candidate;
+        bestDistance = distance;
+        bestIsStairTread = isStairTread;
+      }
+    }
+    return best === null ? null : clonePoint(best);
+  }
+
+  private isObservedStandable(dim: string, position: Vec3Like, allowFluid: boolean): boolean {
+    const feet = this.voxelBlockName(dim, position.x, position.y, position.z);
+    if (feet === null || isBodyBlocked(feet, allowFluid)) return false;
+    const head = this.voxelBlockName(dim, position.x, position.y + 1, position.z);
+    if (head === null || isBodyBlocked(head, allowFluid)) return false;
+    const floor = this.voxelBlockName(dim, position.x, position.y - 1, position.z);
+    return floor !== null && !isFloorUnsupported(floor, allowFluid);
+  }
+
+  private relayPlanFromPrefix(
+    prefix: { waypoints: Vec3Like[]; bucketKeys: string[] } | null,
+  ): CorridorRelayPlan | null {
+    if (prefix === null) return null;
+    return {
+      waypoints: prefix.waypoints.map((point) => clonePoint(point)),
+      bucketKeys: prefix.bucketKeys,
+      totalHops: prefix.bucketKeys.length - 1,
+      source: 'corridor_lattice',
+    };
   }
 
   private collectComponent(
@@ -1335,9 +1567,12 @@ export class CorridorLattice {
           cell.by + offset.dy,
           cell.bz + offset.dz,
         );
+        const neighbor = this.cellByKey(neighborKey);
+        if (neighbor === undefined) continue;
+        // Historical pillar-up shortcuts must not claim reachability.
+        if (this.isImpossibleUpwardStep(cell.dim, cell.anchor, neighbor.anchor)) continue;
         if (neighborKey === goalKey) return true;
         if (visited.has(neighborKey)) continue;
-        if (this.cellByKey(neighborKey) === undefined) continue;
         visited.add(neighborKey);
         queue.push(neighborKey);
       }
