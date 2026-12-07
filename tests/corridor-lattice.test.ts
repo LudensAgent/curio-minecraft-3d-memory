@@ -26,6 +26,8 @@ const STONE: BlockState = { name: 'minecraft:stone', properties: {} };
 const DOOR: BlockState = { name: 'minecraft:oak_door', properties: { open: 'true' } };
 const LADDER: BlockState = { name: 'minecraft:ladder', properties: {} };
 const WATER: BlockState = { name: 'minecraft:water', properties: {} };
+const LAVA: BlockState = { name: 'minecraft:lava', properties: {} };
+const TORCH: BlockState = { name: 'minecraft:wall_torch', properties: {} };
 
 const tempDirs: string[] = [];
 
@@ -727,10 +729,29 @@ describe('corridor relay standable recovery, retries and reachable prefixes', ()
   });
 
   it('returns the reachable prefix of a single shaft with a mid-shaft obstruction', () => {
-    const cases: { name: string; blockedY: number; expectPrefix: boolean }[] = [
-      { name: 'mid-shaft block keeps the clear prefix', blockedY: 68, expectPrefix: true },
-      { name: 'block at the first waypoint returns null', blockedY: 80, expectPrefix: false },
-      { name: 'block at the second waypoint returns null', blockedY: 74, expectPrefix: false },
+    const cases: {
+      name: string;
+      blockedY: number;
+      expectedWaypoints: string[] | null;
+      expectedHops?: number;
+      expectedLastBucket?: string;
+    }[] = [
+      {
+        name: 'mid-shaft block stops right before the obstructed bucket',
+        blockedY: 68,
+        expectedWaypoints: ['0,80,0', '0,74,0', '0,70,0'],
+        expectedHops: 5,
+        expectedLastBucket: `${DIM}|0,35,0`,
+      },
+      {
+        name: 'block at an unthinned intermediate bucket still stops before it',
+        blockedY: 74,
+        expectedWaypoints: ['0,80,0', '0,76,0'],
+        expectedHops: 2,
+        expectedLastBucket: `${DIM}|0,38,0`,
+      },
+      { name: 'block at the first waypoint returns null', blockedY: 80, expectedWaypoints: null },
+      { name: 'block at the immediate next hop returns null', blockedY: 78, expectedWaypoints: null },
     ];
     for (const testCase of cases) {
       const map = new VoxelMap(WORLD);
@@ -755,17 +776,17 @@ describe('corridor relay standable recovery, retries and reachable prefixes', ()
         from: { x: 0, y: 80, z: 0 },
         to: { x: 0, y: 60, z: 0 },
       });
-      if (!testCase.expectPrefix) {
+      if (testCase.expectedWaypoints === null) {
         expect(plan, testCase.name).toBeNull();
         continue;
       }
       expect(plan, testCase.name).not.toBeNull();
       expect(plan?.waypoints.map((point) => `${point.x},${point.y},${point.z}`), testCase.name)
-        .toEqual(['0,80,0', '0,74,0']);
-      expect(plan?.totalHops, testCase.name).toBe(3);
-      expect(plan?.bucketKeys, testCase.name).toHaveLength(4);
+        .toEqual(testCase.expectedWaypoints);
+      expect(plan?.totalHops, testCase.name).toBe(testCase.expectedHops);
+      expect(plan?.bucketKeys, testCase.name).toHaveLength((testCase.expectedHops ?? 0) + 1);
       expect(plan?.bucketKeys[0], testCase.name).toBe(`${DIM}|0,40,0`);
-      expect(plan?.bucketKeys.at(-1), testCase.name).toBe(`${DIM}|0,37,0`);
+      expect(plan?.bucketKeys.at(-1), testCase.name).toBe(testCase.expectedLastBucket);
     }
   });
 });
@@ -1042,6 +1063,7 @@ describe('corridor lattice impossible upward steps', () => {
       { name: 'pillar up one block', from: { x: 0, y: 65, z: 0 }, to: { x: 0, y: 66, z: 0 }, expectEdge: false },
       { name: 'pillar up two blocks', from: { x: 2, y: 64, z: 0 }, to: { x: 2, y: 66, z: 0 }, expectEdge: false },
       { name: 'two-to-one cliff', from: { x: 5, y: 64, z: 0 }, to: { x: 6, y: 66, z: 0 }, expectEdge: false },
+      { name: 'L-corner one-to-one staircase', from: { x: 7, y: 64, z: 2 }, to: { x: 6, y: 66, z: 1 }, expectEdge: true },
       { name: 'one-to-one stair step', from: { x: 9, y: 65, z: 0 }, to: { x: 10, y: 66, z: 0 }, expectEdge: true },
       { name: 'two-to-two stair run', from: { x: 12, y: 64, z: 0 }, to: { x: 14, y: 66, z: 0 }, expectEdge: true },
       { name: 'three-block drop', from: { x: 16, y: 67, z: 0 }, to: { x: 16, y: 64, z: 0 }, expectEdge: true },
@@ -1107,7 +1129,8 @@ describe('corridor lattice impossible upward steps', () => {
     expect(ladderPlan?.waypoints[0]).toEqual({ x: 8, y: 63, z: 0 });
     expect(ladderPlan?.waypoints.at(-1)).toEqual(ladderTo);
 
-    // Water column: dy = +1 with no horizontal progress.
+    // Water column: recorded when observed, rejected by default dry routes,
+    // and resolved when the caller explicitly allows fluid traversal.
     const waterMap = new VoxelMap(WORLD);
     observe(waterMap, WATER, { x: 20, y: 66, z: 0 }, 100);
     observe(waterMap, STONE, { x: 20, y: 64, z: 0 }, 110);
@@ -1121,9 +1144,150 @@ describe('corridor lattice impossible upward steps', () => {
     expect(waterResult.edgeAdded).toBe(true);
     expect(hasEdge(waterLattice, waterFrom, waterTo)).toBe(true);
 
-    const waterPlan = waterLattice.resolveCorridorRelays({ dim: DIM, from: waterFrom, to: waterTo });
+    expect(waterLattice.resolveCorridorRelays({ dim: DIM, from: waterFrom, to: waterTo })).toBeNull();
+    const waterPlan = waterLattice.resolveCorridorRelays({
+      dim: DIM,
+      from: waterFrom,
+      to: waterTo,
+      allowFluid: true,
+    });
     expect(waterPlan).not.toBeNull();
     expect(waterPlan?.waypoints).toEqual([waterFrom, waterTo]);
+  });
+
+  it('rejects flooded intermediate hops on dry routes, allows swim bypasses, and always rejects lava', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    // Direct 12m flat tunnel with water at an unthinned interior bucket (x=4).
+    const direct = [0, 2, 4, 6, 8, 10, 12].map((x) => ({ x, y: 64, z: 0 }));
+    // Dry northern bypass around the flooded cell.
+    const bypass = [
+      { x: 0, y: 64, z: 0 },
+      { x: 0, y: 64, z: -2 },
+      { x: 2, y: 64, z: -2 },
+      { x: 4, y: 64, z: -2 },
+      { x: 6, y: 64, z: -2 },
+      { x: 8, y: 64, z: -2 },
+      { x: 10, y: 64, z: -2 },
+      { x: 12, y: 64, z: -2 },
+      { x: 12, y: 64, z: 0 },
+    ];
+    for (const pos of [...direct, ...bypass]) {
+      seedAir(map, pos, 100);
+      observe(map, STONE, { x: pos.x, y: pos.y - 1, z: pos.z }, 105);
+    }
+    // Flood the entire 2x2x2 bucket at (4, 64, 0) so no dry cell exists inside it.
+    for (let dx = 0; dx <= 1; dx += 1) {
+      for (let dz = 0; dz <= 1; dz += 1) {
+        observe(map, WATER, { x: 4 + dx, y: 64, z: dz }, 120);
+        observe(map, WATER, { x: 4 + dx, y: 65, z: dz }, 125);
+      }
+    }
+
+    let at = 1_000;
+    const walk = (positions: { x: number; y: number; z: number }[]): void => {
+      for (const position of positions) {
+        at += 100;
+        lattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: `op-${at}` });
+      }
+      at += 10_000;
+    };
+    walk(direct);
+    walk(bypass);
+
+    // Dry route detects the unthinned flooded hop at (4,64,0) and takes the dry bypass.
+    const dryPlan = lattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 12, y: 64, z: 0 },
+      maxSpacingMeters: 14,
+    });
+    expect(dryPlan).not.toBeNull();
+    expect(dryPlan?.bucketKeys).not.toContain(bucketKey(4, 64, 0));
+    expect(dryPlan?.waypoints.some((w) => w.z === -2)).toBe(true);
+
+    // With allowFluid=true on a fresh lattice, the shorter water tunnel is accepted.
+    const swimLattice = new CorridorLattice();
+    swimLattice.attachVoxelMap(map);
+    at = 1_000;
+    for (const position of direct) {
+      at += 100;
+      swimLattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: 'swim' });
+    }
+    const swimPlan = swimLattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 12, y: 64, z: 0 },
+      allowFluid: true,
+    });
+    expect(swimPlan).not.toBeNull();
+    expect(swimPlan?.bucketKeys).toContain(bucketKey(4, 64, 0));
+
+    // Lava is rejected even when allowFluid=true (both via change-report cooling
+    // and via direct voxel validation on a freshly attached lattice).
+    for (let dx = 0; dx <= 1; dx += 1) {
+      for (let dz = 0; dz <= 1; dz += 1) {
+        observe(map, LAVA, { x: 4 + dx, y: 64, z: dz }, 200);
+      }
+    }
+    expect(swimLattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 12, y: 64, z: 0 },
+      allowFluid: true,
+    })).toBeNull();
+
+    const lavaCheckLattice = new CorridorLattice();
+    lavaCheckLattice.attachVoxelMap(map);
+    at = 1_000;
+    for (const position of direct) {
+      at += 100;
+      lavaCheckLattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: 'lava-check' });
+    }
+    const lavaPlan = lavaCheckLattice.resolveCorridorRelays({
+      dim: DIM,
+      from: { x: 0, y: 64, z: 0 },
+      to: { x: 12, y: 64, z: 0 },
+      allowFluid: true,
+    });
+    // Prefix stops right before the lava bucket at (2,64,0) and never enters (4,64,0).
+    expect(lavaPlan).not.toBeNull();
+    expect(lavaPlan?.waypoints).toEqual([{ x: 0, y: 64, z: 0 }, { x: 2, y: 64, z: 0 }]);
+    expect(lavaPlan?.bucketKeys).not.toContain(bucketKey(4, 64, 0));
+  });
+
+  it('does not cool corridors when clearing side obstacles or placing torches, but cools on floor loss or water inflow', () => {
+    const map = new VoxelMap(WORLD);
+    const lattice = new CorridorLattice();
+    lattice.attachVoxelMap(map);
+
+    const a = { x: 0, y: 64, z: 0 };
+    const b = { x: 2, y: 64, z: 0 };
+    const c = { x: 4, y: 64, z: 0 };
+    for (const pos of [a, b, c]) {
+      seedAir(map, pos, 100);
+      observe(map, STONE, { x: pos.x, y: pos.y - 1, z: pos.z }, 105);
+    }
+    // Side wall inside b's 2x2x2 bucket at (3, 64, 1) — not supporting b's anchor.
+    observe(map, STONE, { x: 3, y: 64, z: 1 }, 110);
+
+    lattice.recordMeasuredTransition({ dim: DIM, position: a, observedAt: 1_000, operationId: 'clear' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: b, observedAt: 1_100, operationId: 'clear' });
+    lattice.recordMeasuredTransition({ dim: DIM, position: c, observedAt: 1_200, operationId: 'clear' });
+
+    // Mining the side wall to air must not cool b's incident edges.
+    observe(map, AIR, { x: 3, y: 64, z: 1 }, 2_000);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c })).not.toBeNull();
+
+    // Placing a wall torch at b's head height neither cools nor blocks the corridor.
+    observe(map, TORCH, { x: 2, y: 65, z: 0 }, 2_500);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c })).not.toBeNull();
+
+    // Water flowing into b cools its incident edges and blocks dry relays.
+    observe(map, WATER, b, 3_000);
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: a, to: c })).toBeNull();
   });
 
   it('skips poisoned vertical shortcuts restored from a historical snapshot', () => {
