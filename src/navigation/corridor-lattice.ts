@@ -49,6 +49,21 @@ export const CORRIDOR_HIT_THROTTLE_MS = 10_000;
 /** Directed-edge cooldown after a reported obstruction or a voxel change. */
 export const CORRIDOR_EDGE_COOLDOWN_MS = 60_000;
 
+/** Default online-active age (4h) before single-visit spurs/redundant tracks expire. */
+export const DEFAULT_CORRIDOR_PRUNE_TTL_MS = 4 * 60 * 60 * 1_000;
+
+/** Default online-active age (12h) before deep single-visit dead-end shafts expire. */
+export const DEFAULT_CORRIDOR_DEEP_SHAFT_PRUNE_TTL_MS = 12 * 60 * 60 * 1_000;
+
+/** Minimum resident buckets in a dimension before periodic pruning activates. */
+export const DEFAULT_CORRIDOR_PRUNE_MIN_CELLS = 2_000;
+
+/** Maximum kept-graph directed hops verified to guarantee zero path fragmentation. */
+export const DEFAULT_CORRIDOR_PRUNE_MAX_DETOUR_HOPS = 24;
+
+/** Vertical span (blocks) above which an expired single-visit component gets deep-shaft protection. */
+export const DEFAULT_CORRIDOR_PRUNE_DEEP_SPAN_Y = 10;
+
 const DIRECTION_COUNT = 26;
 
 interface DirectionOffset {
@@ -235,6 +250,45 @@ export interface CorridorNearestRequest {
   readonly target: Vec3Like;
   readonly reference?: Vec3Like;
   readonly maxRadius?: number;
+}
+
+export interface CorridorPruneOptions {
+  /** Current wall-clock timestamp (ms). Defaults to the lattice clock. */
+  readonly now?: number;
+  /**
+   * Accumulated offline or paused duration (ms) inside the current session that
+   * must not count toward cell expiration. Defaults to `0`.
+   */
+  readonly currentSessionOfflineMs?: number;
+  /**
+   * Online-active age threshold (ms) for single-visit (`hits === 1`) non-doorway
+   * cells outside deep vertical shafts. Defaults to `DEFAULT_CORRIDOR_PRUNE_TTL_MS` (4h).
+   */
+  readonly maxAgeMs?: number;
+  /**
+   * Online-active age threshold (ms) for deep (`spanY >= 10`) single-visit dead-end
+   * shaft components. Defaults to `DEFAULT_CORRIDOR_DEEP_SHAFT_PRUNE_TTL_MS` (12h).
+   */
+  readonly deepShaftMaxAgeMs?: number;
+  /**
+   * Skip pruning in any dimension with fewer than this many resident buckets.
+   * Defaults to `DEFAULT_CORRIDOR_PRUNE_MIN_CELLS` (2,000).
+   */
+  readonly minCellsPerDim?: number;
+  /**
+   * Maximum directed hops inside the kept graph when verifying an existing bypass
+   * `u ~> v` for every boundary pair `(u -> C -> v)`. Defaults to `24`.
+   */
+  readonly maxDetourHops?: number;
+  /** Limit pruning to a single dimension; omit to prune all resident dimensions. */
+  readonly dim?: string;
+}
+
+export interface CorridorPruneResult {
+  readonly prunedCells: number;
+  readonly protectedBridgeCells: number;
+  readonly protectedDeepShaftCells: number;
+  readonly byDim: Readonly<Record<string, number>>;
 }
 
 interface CorridorCell {
@@ -473,6 +527,8 @@ export class CorridorLattice {
   private readonly dirty = new Map<string, number>();
   private readonly pendingDeletes = new Map<string, { key: CorridorCellKey; revision: number }>();
   private revisionCounter = 0;
+  private sessionStartAt: number;
+  private readonly restoredMaxVisitedAt = new Map<string, number>();
   private voxelMap: VoxelMap | null = null;
   private unsubscribeVoxel: (() => void) | null = null;
 
@@ -488,6 +544,7 @@ export class CorridorLattice {
     this.maxCellsPerDim = maxCellsPerDim;
     this.now = options.now ?? Date.now;
     this.edgeCooldownMs = cooldown;
+    this.sessionStartAt = this.now();
   }
 
   /** Local mutation revision (not a time, observation count or hit count). */
@@ -606,6 +663,7 @@ export class CorridorLattice {
    */
   restoreSnapshot(snapshot: CorridorLatticeSnapshot): void {
     this.clearState();
+    this.sessionStartAt = this.now();
     for (const record of snapshot.cells) {
       this.validateRecord(record);
       const cell = this.createCell(record.dim, record.anchor);
@@ -615,6 +673,10 @@ export class CorridorLattice {
       cell.lastCountedAt = record.lastVisitedAt;
       cell.flags = record.flags;
       cell.fromPriorSession = true;
+      const priorMax = this.restoredMaxVisitedAt.get(record.dim);
+      if (priorMax === undefined || record.lastVisitedAt > priorMax) {
+        this.restoredMaxVisitedAt.set(record.dim, record.lastVisitedAt);
+      }
     }
     // Restoration installs committed state; eviction bookkeeping above is not a
     // new deletion the caller needs to persist.
@@ -946,6 +1008,163 @@ export class CorridorLattice {
     };
   }
 
+  /**
+   * Topology-safe expiration of single-visit (`hits === 1`) non-doorway buckets.
+   *
+   * Offline gaps never count toward expiration (stored `lastVisitedAt` values
+   * remain authentic real timestamps). Candidate expired cells are decomposed
+   * into weakly-connected components `C`, and `C` is pruned only when deleting
+   * it preserves directed reachability for every boundary pair `(u -> C -> v)`
+   * through the kept graph `K = V \ expired` within `maxDetourHops`. Unique
+   * bridges and doorways are never pruned; deep vertical dead-end shafts
+   * (`spanY >= 10`) are retained until `deepShaftMaxAgeMs`.
+   */
+  pruneExpiredSingleVisitCells(options: CorridorPruneOptions = {}): CorridorPruneResult {
+    const now = options.now ?? this.now();
+    assertFiniteNumber(now, 'now');
+    const currentSessionOfflineMs = options.currentSessionOfflineMs ?? 0;
+    assertFiniteNumber(currentSessionOfflineMs, 'currentSessionOfflineMs');
+    if (currentSessionOfflineMs < 0) {
+      throw new Error(`currentSessionOfflineMs must be non-negative: ${String(currentSessionOfflineMs)}`);
+    }
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_CORRIDOR_PRUNE_TTL_MS;
+    assertFiniteNumber(maxAgeMs, 'maxAgeMs');
+    if (maxAgeMs < 0) throw new Error(`maxAgeMs must be non-negative: ${String(maxAgeMs)}`);
+    const deepShaftMaxAgeMs = Math.max(
+      maxAgeMs,
+      options.deepShaftMaxAgeMs ?? DEFAULT_CORRIDOR_DEEP_SHAFT_PRUNE_TTL_MS,
+    );
+    assertFiniteNumber(deepShaftMaxAgeMs, 'deepShaftMaxAgeMs');
+    const minCellsPerDim = options.minCellsPerDim ?? DEFAULT_CORRIDOR_PRUNE_MIN_CELLS;
+    if (!Number.isSafeInteger(minCellsPerDim) || minCellsPerDim < 0) {
+      throw new Error(`minCellsPerDim must be a non-negative safe integer: ${String(minCellsPerDim)}`);
+    }
+    const maxDetourHops = options.maxDetourHops ?? DEFAULT_CORRIDOR_PRUNE_MAX_DETOUR_HOPS;
+    if (!Number.isSafeInteger(maxDetourHops) || maxDetourHops < 0) {
+      throw new Error(`maxDetourHops must be a non-negative safe integer: ${String(maxDetourHops)}`);
+    }
+    if (options.dim !== undefined) assertNonEmptyString(options.dim, 'dim');
+
+    const currentSessionOnlineMs = Math.max(0, now - this.sessionStartAt - currentSessionOfflineMs);
+    const targetDims = options.dim !== undefined ? [options.dim] : [...this.dims.keys()];
+    let prunedCells = 0;
+    let protectedBridgeCells = 0;
+    let protectedDeepShaftCells = 0;
+    const byDim: Record<string, number> = {};
+
+    for (const dim of targetDims) {
+      const map = this.dims.get(dim);
+      if (map === undefined || map.size < minCellsPerDim) continue;
+
+      const expiredAges = new Map<string, number>();
+      for (const cell of map.values()) {
+        if (cell.hits !== 1 || (cell.flags & CORRIDOR_FLAG_DOORWAY) !== 0) continue;
+        const ageMs = this.effectiveOnlineAgeMs(
+          dim,
+          cell,
+          now,
+          currentSessionOfflineMs,
+          currentSessionOnlineMs,
+        );
+        if (ageMs >= maxAgeMs) expiredAges.set(cell.key, ageMs);
+      }
+      if (expiredAges.size === 0) continue;
+
+      const outAdj = new Map<string, string[]>();
+      const inAdj = new Map<string, string[]>();
+      for (const key of map.keys()) {
+        outAdj.set(key, []);
+        inAdj.set(key, []);
+      }
+      for (const cell of map.values()) {
+        const outs = outAdj.get(cell.key)!;
+        for (let direction = 0; direction < DIRECTION_COUNT; direction += 1) {
+          if ((cell.outMask & (1 << direction)) === 0) continue;
+          const offset = DIRECTION_OFFSETS[direction]!;
+          const neighborKey = corridorBucketKey(
+            dim,
+            cell.bx + offset.dx,
+            cell.by + offset.dy,
+            cell.bz + offset.dz,
+          );
+          if (!map.has(neighborKey)) continue;
+          outs.push(neighborKey);
+          inAdj.get(neighborKey)!.push(cell.key);
+        }
+      }
+
+      const visited = new Set<string>();
+      const toDelete: CorridorCell[] = [];
+      for (const startKey of expiredAges.keys()) {
+        if (visited.has(startKey)) continue;
+        const comp: CorridorCell[] = [];
+        const inK = new Set<string>();
+        const outK = new Set<string>();
+        let minY = Number.POSITIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        let minAgeMs = Number.POSITIVE_INFINITY;
+        const queue: string[] = [startKey];
+        visited.add(startKey);
+        while (queue.length > 0) {
+          const curKey = queue.pop()!;
+          const cell = map.get(curKey)!;
+          comp.push(cell);
+          if (cell.anchor.y < minY) minY = cell.anchor.y;
+          if (cell.anchor.y > maxY) maxY = cell.anchor.y;
+          const cellAge = expiredAges.get(curKey)!;
+          if (cellAge < minAgeMs) minAgeMs = cellAge;
+          for (const nb of outAdj.get(curKey)!) {
+            if (expiredAges.has(nb)) {
+              if (!visited.has(nb)) {
+                visited.add(nb);
+                queue.push(nb);
+              }
+            } else {
+              outK.add(nb);
+            }
+          }
+          for (const nb of inAdj.get(curKey)!) {
+            if (expiredAges.has(nb)) {
+              if (!visited.has(nb)) {
+                visited.add(nb);
+                queue.push(nb);
+              }
+            } else {
+              inK.add(nb);
+            }
+          }
+        }
+
+        if (maxY - minY >= DEFAULT_CORRIDOR_PRUNE_DEEP_SPAN_Y && minAgeMs < deepShaftMaxAgeMs) {
+          protectedDeepShaftCells += comp.length;
+          continue;
+        }
+        if (
+          inK.size > 0
+          && outK.size > 0
+          && !this.areBoundaryPairsCoveredInKept(inK, outK, outAdj, expiredAges, maxDetourHops)
+        ) {
+          protectedBridgeCells += comp.length;
+          continue;
+        }
+        for (const cell of comp) toDelete.push(cell);
+      }
+
+      if (toDelete.length > 0) {
+        for (const cell of toDelete) this.deleteCell(map, cell);
+        prunedCells += toDelete.length;
+        byDim[dim] = toDelete.length;
+      }
+    }
+
+    return {
+      prunedCells,
+      protectedBridgeCells,
+      protectedDeepShaftCells,
+      byDim,
+    };
+  }
+
   // --- internals ---------------------------------------------------------
 
   private clearState(): void {
@@ -956,6 +1175,75 @@ export class CorridorLattice {
     this.operationCounts.clear();
     this.edgeCooldownUntil.clear();
     this.edgeFailStreak.clear();
+    this.restoredMaxVisitedAt.clear();
+  }
+
+  private effectiveOnlineAgeMs(
+    dim: string,
+    cell: CorridorCell,
+    now: number,
+    currentSessionOfflineMs: number,
+    currentSessionOnlineMs: number,
+  ): number {
+    if (cell.fromPriorSession) {
+      const priorMax = this.restoredMaxVisitedAt.get(dim) ?? cell.lastVisitedAt;
+      return Math.max(0, priorMax - cell.lastVisitedAt) + currentSessionOnlineMs;
+    }
+    return Math.max(0, now - cell.lastVisitedAt - currentSessionOfflineMs);
+  }
+
+  private areBoundaryPairsCoveredInKept(
+    inK: ReadonlySet<string>,
+    outK: ReadonlySet<string>,
+    outAdj: ReadonlyMap<string, readonly string[]>,
+    expired: ReadonlyMap<string, number>,
+    maxDetourHops: number,
+  ): boolean {
+    for (const u of inK) {
+      const needed = new Set<string>();
+      for (const v of outK) {
+        if (v !== u) needed.add(v);
+      }
+      if (needed.size === 0) continue;
+      if (maxDetourHops === 0) return false;
+      const dist = new Map<string, number>([[u, 0]]);
+      const queue: string[] = [u];
+      for (let head = 0; head < queue.length && needed.size > 0; head += 1) {
+        const cur = queue[head]!;
+        const depth = dist.get(cur)!;
+        if (depth >= maxDetourHops) continue;
+        const neighbors = outAdj.get(cur);
+        if (neighbors === undefined) continue;
+        for (const nb of neighbors) {
+          if (expired.has(nb) || dist.has(nb)) continue;
+          dist.set(nb, depth + 1);
+          needed.delete(nb);
+          if (needed.size === 0) break;
+          queue.push(nb);
+        }
+      }
+      if (needed.size > 0) return false;
+    }
+    return true;
+  }
+
+  private deleteCell(map: Map<string, CorridorCell>, victim: CorridorCell): void {
+    map.delete(victim.key);
+    this.dirty.delete(victim.key);
+    const grounded = this.lastGrounded.get(victim.dim);
+    if (grounded?.bucketKey === victim.key) this.lastGrounded.delete(victim.dim);
+    for (let direction = 0; direction < DIRECTION_COUNT; direction += 1) {
+      if ((victim.outMask & (1 << direction)) !== 0) {
+        const key = edgeKey(victim.key, direction);
+        this.edgeCooldownUntil.delete(key);
+        this.edgeFailStreak.delete(key);
+      }
+    }
+    this.revisionCounter += 1;
+    this.pendingDeletes.set(victim.key, {
+      key: { dim: victim.dim, bx: victim.bx, by: victim.by, bz: victim.bz },
+      revision: this.revisionCounter,
+    });
   }
 
   private createCell(dim: string, position: Vec3Like): CorridorCell {
@@ -1012,13 +1300,7 @@ export class CorridorLattice {
     }
     const victim = cold ?? hotNonDoorway ?? oldest;
     if (victim === null) return;
-    map.delete(victim.key);
-    this.dirty.delete(victim.key);
-    this.revisionCounter += 1;
-    this.pendingDeletes.set(victim.key, {
-      key: { dim: victim.dim, bx: victim.bx, by: victim.by, bz: victim.bz },
-      revision: this.revisionCounter,
-    });
+    this.deleteCell(map, victim);
   }
 
   private countHit(cell: CorridorCell, operationId: string | undefined, observedAt: number): boolean {

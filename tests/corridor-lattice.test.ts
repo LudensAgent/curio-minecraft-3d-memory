@@ -1333,3 +1333,184 @@ describe('corridor lattice impossible upward steps', () => {
     expect(proximity?.connectedFromReference).toBe(false);
   });
 });
+
+describe('corridor lattice topology-safe expiration pruning', () => {
+  const HOUR_MS = 60 * 60 * 1_000;
+
+  it('prunes expired spurs and redundant parallel tracks while preserving directed one-way loops, bridges, and doorways', () => {
+    let clock = 1_000;
+    const lattice = new CorridorLattice({ now: () => clock });
+    const walk = (positions: readonly { x: number; y: number; z: number }[], opId: string, startAt: number): void => {
+      let at = startAt;
+      for (const position of positions) {
+        lattice.recordMeasuredTransition({ dim: DIM, position, observedAt: at, operationId: opId });
+        at += 100;
+      }
+    };
+
+    // Hot trunk A -> B -> C -> D (hits = 2).
+    const trunk = [
+      { x: 0, y: 64, z: 0 },
+      { x: 2, y: 64, z: 0 },
+      { x: 4, y: 64, z: 0 },
+      { x: 6, y: 64, z: 0 },
+    ];
+    walk(trunk, 'trunk-1', 1_000);
+    walk(trunk, 'trunk-2', 20_000);
+
+    // 1. Dead-end single-visit spur off trunk[0]: (0,64,0) -> (0,64,2) -> (0,64,4).
+    walk([trunk[0]!, { x: 0, y: 64, z: 2 }, { x: 0, y: 64, z: 4 }], 'spur', 40_000);
+
+    // 2. Redundant single-visit parallel track beside the hot trunk:
+    //    (0,64,0) -> (2,64,-2) -> (4,64,-2) -> (6,64,0).
+    //    Covered by the kept trunk in 3 directed hops (<= 24).
+    walk([trunk[0]!, { x: 2, y: 64, z: -2 }, { x: 4, y: 64, z: -2 }, trunk[3]!], 'parallel', 60_000);
+
+    // 3. Doorway spur (must never be pruned even when hits === 1 and expired).
+    lattice.recordMeasuredTransition({
+      dim: DIM,
+      position: { x: 6, y: 64, z: 2 },
+      observedAt: 80_000,
+      operationId: 'door-spur',
+      isDoorway: true,
+    });
+
+    // 4. Directed one-way drop loop: hot drop high(20,66,0) -> low(20,63,0),
+    //    plus expired single-visit upward stair return low -> (22,64,0) -> (22,65,2) -> high.
+    //    Deleting the single-visit stair would break directed reachability low -> high!
+    const high = { x: 20, y: 66, z: 0 };
+    const low = { x: 20, y: 63, z: 0 };
+    walk([high, low], 'drop-1', 100_000);
+    walk([high, low], 'drop-2', 120_000);
+    walk([low, { x: 22, y: 64, z: 0 }, { x: 22, y: 65, z: 2 }, high], 'climb-once', 140_000);
+
+    // 5. Unique single-visit bridge connecting trunk[3] (6,64,0) to remote hot hub (10,64,0) -> (12,64,0).
+    const hub = [{ x: 10, y: 64, z: 0 }, { x: 12, y: 64, z: 0 }];
+    walk(hub, 'hub-1', 160_000);
+    walk(hub, 'hub-2', 180_000);
+    walk([trunk[3]!, { x: 8, y: 64, z: 0 }, hub[0]!], 'bridge-once', 200_000);
+
+    clock = 5 * HOUR_MS;
+    // Default minCellsPerDim=2000 skips small dimensions cleanly.
+    const skipped = lattice.pruneExpiredSingleVisitCells({ now: clock });
+    expect(skipped.prunedCells).toBe(0);
+
+    const res = lattice.pruneExpiredSingleVisitCells({ now: clock, minCellsPerDim: 0 });
+    // Pruned: 2 spur cells + 2 parallel track cells = 4 cells.
+    expect(res.prunedCells).toBe(4);
+    expect(res.byDim[DIM]).toBe(4);
+    // Protected bridges: 2 climb-loop cells + 1 unique bridge cell = 3 cells.
+    expect(res.protectedBridgeCells).toBe(3);
+
+    // Spur and parallel bypass are gone.
+    expect(lattice.cell(DIM, 0, 32, 1)).toBeNull();
+    expect(lattice.cell(DIM, 0, 32, 2)).toBeNull();
+    expect(lattice.cell(DIM, 1, 32, -1)).toBeNull();
+    expect(lattice.cell(DIM, 2, 32, -1)).toBeNull();
+
+    // Doorway, directed climb loop, and unique bridge survive with full directed reachability.
+    expect(lattice.cell(DIM, 3, 32, 1)).not.toBeNull();
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: low, to: high })).not.toBeNull();
+    expect(lattice.resolveCorridorRelays({ dim: DIM, from: trunk[0]!, to: hub[1]! })).not.toBeNull();
+  });
+
+  it('excludes offline restarts and mid-session offline duration without rewriting timestamps', () => {
+    const tShutdown = 10 * HOUR_MS;
+    const recentBeforeShutdown = tShutdown - 30 * 60 * 1_000; // 30m before shutdown
+    const oldBeforeShutdown = tShutdown - 5 * HOUR_MS; // 5h before shutdown
+
+    // Session 2 starts 24 hours later (offline overnight).
+    let clock = tShutdown + 24 * HOUR_MS;
+    const lattice = new CorridorLattice({ now: () => clock });
+    lattice.restoreSnapshot({
+      cells: [
+        { ...snapshotCell({ x: 0, y: 64, z: 0 }, []), lastVisitedAt: tShutdown, hits: 2 },
+        { ...snapshotCell({ x: 4, y: 64, z: 0 }, []), lastVisitedAt: recentBeforeShutdown, hits: 1 },
+        { ...snapshotCell({ x: 8, y: 64, z: 0 }, []), lastVisitedAt: oldBeforeShutdown, hits: 1 },
+      ],
+    });
+
+    // Immediately after 24h offline restart: only the cell already 5h old at shutdown expires.
+    const atRestart = lattice.pruneExpiredSingleVisitCells({ now: clock, minCellsPerDim: 0 });
+    expect(atRestart.prunedCells).toBe(1);
+    expect(lattice.cell(DIM, 4, 32, 0)).toBeNull();
+    const surviving = lattice.cell(DIM, 2, 32, 0);
+    expect(surviving).not.toBeNull();
+    // Real timestamp is preserved verbatim.
+    expect(surviving?.lastVisitedAt).toBe(recentBeforeShutdown);
+
+    // Advance wall clock by 5 hours, but 2 hours were spent offline/paused => only 3h online elapsed.
+    // Total online age of surviving cell = 0.5h + 3h = 3.5h (< 4h) => still kept!
+    clock += 5 * HOUR_MS;
+    const withOfflinePause = lattice.pruneExpiredSingleVisitCells({
+      now: clock,
+      currentSessionOfflineMs: 2 * HOUR_MS,
+      minCellsPerDim: 0,
+    });
+    expect(withOfflinePause.prunedCells).toBe(0);
+    expect(lattice.cell(DIM, 2, 32, 0)).not.toBeNull();
+
+    // Advance 1 more hour online (total online age = 4.5h >= 4h) => now pruned.
+    clock += 1 * HOUR_MS;
+    const afterOnlineTtl = lattice.pruneExpiredSingleVisitCells({
+      now: clock,
+      currentSessionOfflineMs: 2 * HOUR_MS,
+      minCellsPerDim: 0,
+    });
+    expect(afterOnlineTtl.prunedCells).toBe(1);
+    expect(lattice.cell(DIM, 2, 32, 0)).toBeNull();
+  });
+
+  it('protects deep single-visit shafts until 12h online age and persists pruned deletes through SQLite checkpoint', async () => {
+    const dbPath = makeDbPath();
+    const session = await openSpatialSession({ databasePath: dbPath, worldId: WORLD, gameVersion: '1.20.1' });
+    try {
+      let at = 1_000;
+      // Dead-end deep shaft (spanY = 12, hits = 1) descending from y=64 to y=52.
+      for (let step = 0; step <= 12; step += 1) {
+        session.corridor.recordMeasuredTransition({
+          dim: DIM,
+          position: { x: step, y: 64 - step, z: 0 },
+          observedAt: at,
+          operationId: 'new-mine-shaft',
+          bidirectional: true,
+        });
+        at += 200;
+      }
+      // Hot anchor outside the shaft so the dimension stays non-empty.
+      session.corridor.recordMeasuredTransition({ dim: DIM, position: { x: 40, y: 64, z: 0 }, observedAt: 50_000, operationId: 'base-1' });
+      session.corridor.recordMeasuredTransition({ dim: DIM, position: { x: 40, y: 64, z: 0 }, observedAt: 60_000, operationId: 'base-2' });
+      await session.checkpoint();
+
+      const beforeCount = session.corridor.cellCount(DIM);
+      // At 5h online age: deep shaft (spanY >= 10) is protected.
+      const at5h = session.corridor.pruneExpiredSingleVisitCells({
+        now: 5 * HOUR_MS,
+        minCellsPerDim: 0,
+      });
+      expect(at5h.prunedCells).toBe(0);
+      expect(at5h.protectedDeepShaftCells).toBe(beforeCount - 1);
+
+      // At 13h online age: dead-end deep shaft satisfies Rule B and is pruned.
+      const at13h = session.corridor.pruneExpiredSingleVisitCells({
+        now: 13 * HOUR_MS,
+        minCellsPerDim: 0,
+      });
+      expect(at13h.prunedCells).toBe(beforeCount - 1);
+      expect(session.corridor.cellCount(DIM)).toBe(1);
+
+      await session.checkpoint();
+    } finally {
+      await session.close();
+    }
+
+    // Reopen SQLite and confirm pruned rows were actually removed from disk.
+    const reopened = await openSpatialSession({ databasePath: dbPath, worldId: WORLD });
+    try {
+      expect(reopened.corridor.cellCount(DIM)).toBe(1);
+      expect(reopened.corridor.cell(DIM, 20, 32, 0)).not.toBeNull();
+    } finally {
+      await reopened.close();
+    }
+  });
+});
