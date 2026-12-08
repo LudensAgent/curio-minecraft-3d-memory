@@ -1,7 +1,7 @@
 # Spatial Memory Library
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.11.0-blue.svg" alt="Version 0.11.0">
+  <a href="https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory"><img src="https://img.shields.io/npm/v/%40ludensagent%2Fminecraft-3d-memory.svg" alt="npm @ludensagent/minecraft-3d-memory"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-339933.svg" alt="Node 18+">
   <img src="https://img.shields.io/badge/minecraft-1.20.1-62B47A.svg" alt="Minecraft 1.20.1">
   <img src="https://img.shields.io/badge/typescript-5.x-3178C6.svg" alt="TypeScript 5.x">
@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache 2.0 License">
 </p>
 
-English | [简体中文](README_ZH.md)
+English | [简体中文](README_ZH.md) | [npm (`@ludensagent/minecraft-3d-memory`)](https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory)
 
 A standalone TypeScript library for Minecraft Java 1.20.1 agents. It records what was last observed at a cell, stores semantic place/resource/container facts, searches bounded land routes over the observed voxel map, validates land and water geometry, and persists the working set with an explicit checkpoint. Goals, strategy, resource spend and risk trade-offs remain the agent's decision.
 
@@ -25,45 +25,47 @@ The scope is **land walking and surface-water movement** — jumps, steps, ladde
 - **Semantic facts** (`facts/`): flat place, resource and container anchors with stable ids, original observation times, gone/revoked state and bounded cursor paging. Resource anchors may carry the exact source-cell evidence revision. Container contents remain host-led.
 - **Bounded voxel land search** (`searchLandRoute` / `searchLandRouteAsync`): A* over observed support surfaces for walk/step/drop, plus explicitly allowed horizontal `jump` edges when the caller supplies a `LandMotionModel`, and explicitly allowed `ladder` edges when the caller supplies a `ClimbRegionProvider`. Results require current revalidation and carry `executable: false`.
 - **Land and water validation** (`traversability/`, `water/`): `evaluateLandTransition` / `LandRouteVerifier` check caller-declared land transitions and routes; `evaluateWaterRoute` / `checkWaterArrival` check surface swimming and mounted-boat geometry. Results are geometry/evidence verdicts, never execution.
-- **Explicit SQLite persistence** (`storage/`, `curio-minecraft-3d-memory/storage/sqlite`): one worker owns the connection and transactions. `checkpoint()` is the only explicit save trigger. It commits voxel Sections, placement/visit/portal ledger rows, the append-only journal and the semantic facts domain in one transaction. Manual Section residency, `WorkingSetManager`, bounded dirty batches and facts migration receipts are included.
+- **Explicit SQLite persistence** (`storage/`, `@ludensagent/minecraft-3d-memory/storage/sqlite`): one worker owns the connection and transactions. `checkpoint()` is the only explicit save trigger. It commits voxel Sections, placement/visit/portal ledger rows, the append-only journal and the semantic facts domain in one transaction. Manual Section residency, `WorkingSetManager`, bounded dirty batches and facts migration receipts are included.
 - **Retired domains are read-only metadata.** `legacyStoreSummary` reports row counts and the old `curio:migration` marker. The worker never loads, writes, restores or deletes the retired route tables. Fresh databases do not create them.
 - **Host-independent integration surface**: observation, facts, search, validation and persistence consume caller-supplied evidence, body dimensions and versioned shape providers. The library never imports host source.
 
 ## Requirements
 
 - **Node.js `>= 18`** for the core and `water` entries.
-- **Node.js `>= 20` and `better-sqlite3@^12`** for the SQLite entry. `better-sqlite3` is an optional peer dependency and is only loaded by `curio-minecraft-3d-memory/storage/sqlite`.
+- **Node.js `>= 20` and `better-sqlite3@^12`** for the SQLite entry. `better-sqlite3` is an optional peer dependency and is only loaded by `@ludensagent/minecraft-3d-memory/storage/sqlite`.
 - **Minecraft Java 1.20.1 semantics** for collision shapes and fluid interpretation. The library does not depend on a Minecraft client or server at runtime; callers inject versioned providers.
 - An ESM / NodeNext TypeScript consumer. The package ships runtime JavaScript and `.d.ts` declarations from `dist/`.
 
 ## Install and consume
 
-Build the package and create an installable archive:
+Published on npm as [`@ludensagent/minecraft-3d-memory`](https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory) (current version: `0.11.8`):
+
+```bash
+npm install @ludensagent/minecraft-3d-memory
+```
+
+If you also use the optional SQLite persistence entry (`@ludensagent/minecraft-3d-memory/storage/sqlite`), install `better-sqlite3`:
+
+```bash
+npm install @ludensagent/minecraft-3d-memory better-sqlite3
+```
+
+Import by package name and public subpath — never a source path, `../dist`, `npm link`, or a development-machine directory alias. For local or offline packaging from source, build and pack a tarball instead:
 
 ```bash
 npm install --no-audit --no-fund
 npm run build
 npm pack
-```
-
-Consumers install the real `.tgz` into their own project and import by package name and public subpath — never a source path, `../dist`, `npm link`, or a development-machine directory alias:
-
-```json
-{
-  "dependencies": {
-    "curio-minecraft-3d-memory": "file:./curio-minecraft-3d-memory-0.11.0.tgz",
-    "better-sqlite3": "^12.0.0"
-  }
-}
+# produces ludensagent-minecraft-3d-memory-0.11.8.tgz
 ```
 
 | Entry | Contents | Native dependency |
 |---|---|---|
-| `curio-minecraft-3d-memory` | root entry: observation, voxel, traversability, land search, facts, persistence types and water validation | none |
-| `curio-minecraft-3d-memory/memory` | pure memory core: observation, voxel, query and capability report; no navigation or body entries | none |
-| `curio-minecraft-3d-memory/navigation` | bounded voxel land search (`searchLandRoute`, `searchLandRouteAsync`) | none |
-| `curio-minecraft-3d-memory/water` | water-surface and mounted-boat validation | none |
-| `curio-minecraft-3d-memory/storage/sqlite` | SQLite session, ledgers, journal, facts, working set | `better-sqlite3@^12` |
+| `@ludensagent/minecraft-3d-memory` | root entry: observation, voxel, traversability, land search, facts, persistence types and water validation | none |
+| `@ludensagent/minecraft-3d-memory/memory` | pure memory core: observation, voxel, query and capability report; no navigation or body entries | none |
+| `@ludensagent/minecraft-3d-memory/navigation` | bounded voxel land search (`searchLandRoute`, `searchLandRouteAsync`) | none |
+| `@ludensagent/minecraft-3d-memory/water` | water-surface and mounted-boat validation | none |
+| `@ludensagent/minecraft-3d-memory/storage/sqlite` | SQLite session, ledgers, journal, facts, working set | `better-sqlite3@^12` |
 
 ## Quick start
 
@@ -72,7 +74,7 @@ Consumers install the real `.tgz` into their own project and import by package n
 A host normally keeps one spatial session per world and reuses its map across perception updates:
 
 ```ts
-import { openSpatialSession } from 'curio-minecraft-3d-memory/storage/sqlite';
+import { openSpatialSession } from '@ludensagent/minecraft-3d-memory/storage/sqlite';
 
 const session = await openSpatialSession({
   databasePath,
@@ -95,7 +97,7 @@ Restored cells keep their original evidence times and sources but read as `STALE
 ### Search a bounded land route
 
 ```ts
-import { searchLandRoute } from 'curio-minecraft-3d-memory/navigation';
+import { searchLandRoute } from '@ludensagent/minecraft-3d-memory/navigation';
 
 const result = searchLandRoute({
   map: session.voxel,
@@ -117,7 +119,7 @@ const result = searchLandRoute({
 ### Query voxel state and facts
 
 ```ts
-import { createVoxelFactsQueryPort } from 'curio-minecraft-3d-memory';
+import { createVoxelFactsQueryPort } from '@ludensagent/minecraft-3d-memory';
 
 const port = createVoxelFactsQueryPort({
   worldId,
@@ -135,8 +137,8 @@ Supported query kinds are `cells`, `nodes`, `places`, `resourceAnchors`, `contai
 ### Validate land and water geometry
 
 ```ts
-import { evaluateLandTransition, LandRouteVerifier } from 'curio-minecraft-3d-memory';
-import { checkWaterArrival, evaluateWaterRoute } from 'curio-minecraft-3d-memory/water';
+import { evaluateLandTransition, LandRouteVerifier } from '@ludensagent/minecraft-3d-memory';
+import { checkWaterArrival, evaluateWaterRoute } from '@ludensagent/minecraft-3d-memory/water';
 
 const transition = evaluateLandTransition(map, query, rules, now, limits);
 const route = evaluateWaterRoute(map, waterQuery, now);
@@ -148,7 +150,7 @@ Land validation supports `step`, `drop`, `jump` and `ladder`; `jump` requires an
 ### Manage a bounded working set
 
 ```ts
-import { WorkingSetManager } from 'curio-minecraft-3d-memory/storage/sqlite';
+import { WorkingSetManager } from '@ludensagent/minecraft-3d-memory/storage/sqlite';
 
 const session = await openSpatialSession({
   databasePath,

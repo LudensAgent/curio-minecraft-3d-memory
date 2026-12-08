@@ -1,7 +1,7 @@
 # 空间记忆库
 
 <p>
-  <img src="https://img.shields.io/badge/version-0.11.0-blue.svg" alt="Version 0.11.0">
+  <a href="https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory"><img src="https://img.shields.io/npm/v/%40ludensagent%2Fminecraft-3d-memory.svg" alt="npm @ludensagent/minecraft-3d-memory"></a>
   <img src="https://img.shields.io/badge/node-%3E%3D18-339933.svg" alt="Node 18+">
   <img src="https://img.shields.io/badge/minecraft-1.20.1-62B47A.svg" alt="Minecraft 1.20.1">
   <img src="https://img.shields.io/badge/typescript-5.x-3178C6.svg" alt="TypeScript 5.x">
@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="Apache 2.0 License">
 </p>
 
-[English](README.md) | 简体中文
+[English](README.md) | 简体中文 | [npm（`@ludensagent/minecraft-3d-memory`）](https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory)
 
 面向 Minecraft Java 1.20.1 Agent 的独立 TypeScript 库。它记录每个格最后观察到的状态，保存语义地点/资源/容器事实，在已观察体素地图上进行有界陆地路线搜索，验证陆地与水面几何，并通过显式 checkpoint 持久化工作集。目标、策略、资源投入与风险取舍仍由 Agent 决定。
 
@@ -25,50 +25,54 @@
 - **语义事实**（`facts/`）：扁平的地点、资源、容器 anchor，保留稳定 id、真实观察时间、gone/revoked 状态与有界游标分页。资源 anchor 可携带精确来源格证据版本。容器内容仍由宿主账本管理。
 - **有界体素陆地搜索**（`searchLandRoute` / `searchLandRouteAsync`）：在已观察支撑面上进行 A*，支持 walk/step/drop；调用方显式允许并提供 `LandMotionModel` 时生成水平 `jump` 边；显式允许并提供 `ClimbRegionProvider` 时生成 `ladder` 边。结果要求当前复验，且始终 `executable: false`。
 - **陆地与水面验证**（`traversability/`、`water/`）：`evaluateLandTransition` / `LandRouteVerifier` 验证调用方声明的陆地转换与路线；`evaluateWaterRoute` / `checkWaterArrival` 验证水面游泳与已乘船几何。结果是几何/证据判断，不是执行。
-- **显式 SQLite 持久化**（`storage/`、`curio-minecraft-3d-memory/storage/sqlite`）：单个 Worker 独占连接与事务。`checkpoint()` 是唯一显式保存触发点，在一个事务中提交体素 Section、放置/访问/门户账本、追加式 journal 与语义事实域。包含手动 Section 驻留、`WorkingSetManager`、有界脏批与事实迁移 receipt。
+- **显式 SQLite 持久化**（`storage/`、`@ludensagent/minecraft-3d-memory/storage/sqlite`）：单个 Worker 独占连接与事务。`checkpoint()` 是唯一显式保存触发点，在一个事务中提交体素 Section、放置/访问/门户账本、追加式 journal 与语义事实域。包含手动 Section 驻留、`WorkingSetManager`、有界脏批与事实迁移 receipt。
 - **退役域只读为元数据。** `legacyStoreSummary` 报告旧路线表行数与旧 `curio:migration` 标记。Worker 从不加载、写入、恢复或删除旧路线表；全新数据库也不会创建它们。
 - **与宿主解耦的集成面**：观察、事实、搜索、验证和持久化都消费调用方提供的证据、身体尺寸与版本化形状 Provider；库不 import 宿主源码。
 
 ## 要求
 
 - 核心与 `water` 入口要求 **Node.js `>= 18`**。
-- SQLite 入口要求 **Node.js `>= 20` 与 `better-sqlite3@^12`**。`better-sqlite3` 是可选 peer dependency，仅由 `curio-minecraft-3d-memory/storage/sqlite` 加载。
+- SQLite 入口要求 **Node.js `>= 20` 与 `better-sqlite3@^12`**。`better-sqlite3` 是可选 peer dependency，仅由 `@ludensagent/minecraft-3d-memory/storage/sqlite` 加载。
 - 碰撞形状与流体解释采用 **Minecraft Java 1.20.1 语义**；库本身不依赖 Minecraft 客户端或服务端，由调用方注入版本化 Provider。
 - ESM / NodeNext TypeScript 消费者。包从 `dist/` 发布运行时 JavaScript 与 `.d.ts` 声明。
 
 ## 安装与消费
 
+已在 npm 发布为 [`@ludensagent/minecraft-3d-memory`](https://www.npmjs.com/package/@ludensagent/minecraft-3d-memory)（当前版本：`0.11.8`）：
+
+```bash
+npm install @ludensagent/minecraft-3d-memory
+```
+
+如需使用可选的 SQLite 持久化入口（`@ludensagent/minecraft-3d-memory/storage/sqlite`），同时安装 `better-sqlite3`：
+
+```bash
+npm install @ludensagent/minecraft-3d-memory better-sqlite3
+```
+
+请按包名与公开子路径导入——不要使用源码路径、`../dist`、`npm link` 或开发机目录别名。如需从源码本地打包离线安装：
+
 ```bash
 npm install --no-audit --no-fund
 npm run build
 npm pack
-```
-
-消费者把实际 `.tgz` 安装到自己的项目，并按包名与公开子路径导入——不要使用源码路径、`../dist`、`npm link` 或开发机目录别名：
-
-```json
-{
-  "dependencies": {
-    "curio-minecraft-3d-memory": "file:./curio-minecraft-3d-memory-0.11.0.tgz",
-    "better-sqlite3": "^12.0.0"
-  }
-}
+# 生成 ludensagent-minecraft-3d-memory-0.11.8.tgz
 ```
 
 | 入口 | 内容 | 原生依赖 |
 |---|---|---|
-| `curio-minecraft-3d-memory` | 根入口：观察、体素、通行性、陆地搜索、事实、持久化类型与水面验证 | 无 |
-| `curio-minecraft-3d-memory/memory` | 纯记忆核心：观察、体素、查询与能力报告；无导航或身体入口 | 无 |
-| `curio-minecraft-3d-memory/navigation` | 有界体素陆地搜索（`searchLandRoute`、`searchLandRouteAsync`） | 无 |
-| `curio-minecraft-3d-memory/water` | 水面与已乘船验证 | 无 |
-| `curio-minecraft-3d-memory/storage/sqlite` | SQLite 会话、账本、journal、事实与工作集 | `better-sqlite3@^12` |
+| `@ludensagent/minecraft-3d-memory` | 根入口：观察、体素、通行性、陆地搜索、事实、持久化类型与水面验证 | 无 |
+| `@ludensagent/minecraft-3d-memory/memory` | 纯记忆核心：观察、体素、查询与能力报告；无导航或身体入口 | 无 |
+| `@ludensagent/minecraft-3d-memory/navigation` | 有界体素陆地搜索（`searchLandRoute`、`searchLandRouteAsync`） | 无 |
+| `@ludensagent/minecraft-3d-memory/water` | 水面与已乘船验证 | 无 |
+| `@ludensagent/minecraft-3d-memory/storage/sqlite` | SQLite 会话、账本、journal、事实与工作集 | `better-sqlite3@^12` |
 
 ## 快速开始
 
 ### 打开空间会话
 
 ```ts
-import { openSpatialSession } from 'curio-minecraft-3d-memory/storage/sqlite';
+import { openSpatialSession } from '@ludensagent/minecraft-3d-memory/storage/sqlite';
 
 const session = await openSpatialSession({
   databasePath,
@@ -90,7 +94,7 @@ await session.close();
 ### 搜索有界陆地路线
 
 ```ts
-import { searchLandRoute } from 'curio-minecraft-3d-memory/navigation';
+import { searchLandRoute } from '@ludensagent/minecraft-3d-memory/navigation';
 
 const result = searchLandRoute({
   map: session.voxel,
@@ -112,7 +116,7 @@ const result = searchLandRoute({
 ### 查询体素与事实
 
 ```ts
-import { createVoxelFactsQueryPort } from 'curio-minecraft-3d-memory';
+import { createVoxelFactsQueryPort } from '@ludensagent/minecraft-3d-memory';
 
 const port = createVoxelFactsQueryPort({
   worldId,
@@ -129,8 +133,8 @@ const places = port.query({ kind: 'places', dim, limit: 50 });
 ### 验证陆地与水面几何
 
 ```ts
-import { evaluateLandTransition, LandRouteVerifier } from 'curio-minecraft-3d-memory';
-import { checkWaterArrival, evaluateWaterRoute } from 'curio-minecraft-3d-memory/water';
+import { evaluateLandTransition, LandRouteVerifier } from '@ludensagent/minecraft-3d-memory';
+import { checkWaterArrival, evaluateWaterRoute } from '@ludensagent/minecraft-3d-memory/water';
 ```
 
 陆地验证支持 `step`、`drop`、`jump`、`ladder`；`jump` 需要注入版本化 `LandMotionModel`，`ladder` 需要版本化 `ClimbRegionProvider`。水面路线必须是固定 90° 朝向的等高路线。验证器不搜索路线、不移动身体、不挖掘/放置、不操控船，也不执行救援策略。
@@ -138,7 +142,7 @@ import { checkWaterArrival, evaluateWaterRoute } from 'curio-minecraft-3d-memory
 ### 管理工作集
 
 ```ts
-import { WorkingSetManager } from 'curio-minecraft-3d-memory/storage/sqlite';
+import { WorkingSetManager } from '@ludensagent/minecraft-3d-memory/storage/sqlite';
 
 const manager = new WorkingSetManager(session);
 const prepared = await manager.prepare(dependencySections);
